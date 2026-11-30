@@ -411,8 +411,10 @@ final class MountManager: ObservableObject {
             "--rc", "--rc-no-auth", "--rc-addr", "unix://" + socketPath(c.id),
             "--log-file", logPath(c.id), "--log-level", "NOTICE",
         ]
-        let knownHosts = System.home + "/.ssh/known_hosts"
-        if FileManager.default.fileExists(atPath: knownHosts) { a += ["--sftp-known-hosts-file", knownHosts] }
+        // No --sftp-known-hosts-file: with --sftp-ssh, the system ssh checks host keys (from
+        // ~/.ssh/known_hosts and ~/.ssh/config). rclone would only parse the file, never use it,
+        // and its parser rejects the whole file over one bad line (e.g. a stray ssh-keyscan
+        // banner) that ssh itself skips, which made every mount fail.
         if c.readOnly { a.append("--read-only") }
         a += c.extraFlags.split(whereSeparator: \.isWhitespace).map(String.init)
         return a
