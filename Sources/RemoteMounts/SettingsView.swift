@@ -17,7 +17,7 @@ struct SettingsView: View {
 private struct GeneralSettings: View {
     @EnvironmentObject var m: MountManager
     @AppStorage("notifications") private var notifications = true
-    @AppStorage("showInDock") private var showInDock = false
+    @AppStorage("showInDock") private var showInDock = true
     @AppStorage("clickAction") private var clickAction = "ask"
     @State private var notificationsDenied = false
     @State private var itermEnabled = ITermIntegration.isEnabled
@@ -36,7 +36,7 @@ private struct GeneralSettings: View {
                         let windowOpen = NSApp.windows.contains { $0.isVisible && $0.title == "Remote Mounts" }
                         NSApp.setActivationPolicy(showInDock || windowOpen ? .regular : .accessory)
                     }
-                Text("Useful when the menu bar is crowded: macOS hides menu bar icons that don't fit next to the notch.")
+                Text("Drag any file or folder onto the Remote Mounts Dock icon to send it over your Tailnet.")
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section {

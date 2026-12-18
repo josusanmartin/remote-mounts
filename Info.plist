@@ -17,6 +17,10 @@
 	<key>CFBundleDocumentTypes</key>
 	<array>
 		<dict>
+			<key>CFBundleTypeExtensions</key>
+			<array>
+				<string>*</string>
+			</array>
 			<key>CFBundleTypeName</key>
 			<string>Any File or Folder</string>
 			<key>CFBundleTypeRole</key>
@@ -26,6 +30,8 @@
 			<key>LSItemContentTypes</key>
 			<array>
 				<string>public.item</string>
+				<string>public.data</string>
+				<string>public.content</string>
 				<string>public.folder</string>
 			</array>
 		</dict>
@@ -48,7 +54,7 @@
 	<key>LSMinimumSystemVersion</key>
 	<string>15.0</string>
 	<key>LSUIElement</key>
-	<true/>
+	<false/>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 </dict>

@@ -137,7 +137,7 @@ final class WindowCoordinator: NSObject, NSWindowDelegate {
         } else {
             let p = NSPanel(
                 contentRect: NSRect(x: 0, y: 0, width: 470, height: 540),
-                styleMask: [.titled, .closable, .nonactivatingPanel],
+                styleMask: [.titled, .closable],
                 backing: .buffered,
                 defer: false
             )
@@ -163,7 +163,7 @@ final class WindowCoordinator: NSObject, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         guard let closed = notification.object as? NSWindow, closed === managerWindow else { return }
-        if !UserDefaults.standard.bool(forKey: "showInDock") {
+        if !AppPrefs.showInDock {
             NSApp.setActivationPolicy(.accessory)
         }
     }
@@ -201,6 +201,12 @@ final class WindowCoordinator: NSObject, NSWindowDelegate {
     }
 }
 
+enum AppPrefs {
+    static var showInDock: Bool {
+        UserDefaults.standard.object(forKey: "showInDock") as? Bool ?? true
+    }
+}
+
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
     func applicationWillFinishLaunching(_ notification: Notification) {
@@ -211,10 +217,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             other.activate()
             exit(0)
         }
+        NSApp.setActivationPolicy(AppPrefs.showInDock ? .regular : .accessory)
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        if UserDefaults.standard.bool(forKey: "showInDock") { NSApp.setActivationPolicy(.regular) }
+        NSApp.setActivationPolicy(AppPrefs.showInDock ? .regular : .accessory)
         let center = UNUserNotificationCenter.current()
         center.delegate = self
         center.requestAuthorization(options: [.alert, .sound]) { _, _ in }
@@ -261,7 +268,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         DownloadManager.shared.handle(url)
     }
 
-    // Opening the app again (Finder, Spotlight, `open`) shows the manager window
+    /// Right-click menu on the Dock icon: quick Send Files, Transfers, and server actions.
+    func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
+        let menu = NSMenu()
+        let sendItem = NSMenuItem(title: "Send Files via Tailnet…", action: #selector(dockSendFiles), keyEquivalent: "")
+        sendItem.target = self
+        menu.addItem(sendItem)
+
+        let transfersItem = NSMenuItem(title: "Transfers…", action: #selector(dockShowTransfers), keyEquivalent: "")
+        transfersItem.target = self
+        menu.addItem(transfersItem)
+
+        let manageItem = NSMenuItem(title: "Manage Servers…", action: #selector(dockShowManager), keyEquivalent: "")
+        manageItem.target = self
+        menu.addItem(manageItem)
+
+        let configs = MountManager.shared.configs
+        if !configs.isEmpty {
+            menu.addItem(.separator())
+            for c in configs {
+                let up = MountManager.shared.status(c.id).isUp
+                let item = NSMenuItem(
+                    title: up ? "Open \(c.displayName) in Finder" : "Mount & Open \(c.displayName)",
+                    action: #selector(dockOpenServer(_:)),
+                    keyEquivalent: ""
+                )
+                item.target = self
+                item.representedObject = c.id
+                menu.addItem(item)
+            }
+        }
+        return menu
+    }
+
+    @objc private func dockSendFiles() { SendManager.shared.chooseFilesAndSend() }
+    @objc private func dockShowTransfers() { WindowCoordinator.shared.openTransfers(activate: true) }
+    @objc private func dockShowManager() { MountManager.shared.showManagerWindow?() }
+    @objc private func dockOpenServer(_ sender: NSMenuItem) {
+        if let id = sender.representedObject as? UUID {
+            MountManager.shared.mountAndOpen(id)
+        }
+    }
+
+    // Opening the app again (Finder, Spotlight, clicking Dock icon) shows the manager window
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         MountManager.shared.showManagerWindow?()
         return true
@@ -340,7 +389,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         quitTimer = nil
         quitAlert?.window.orderOut(nil)
         quitAlert = nil
-        if !quit, !UserDefaults.standard.bool(forKey: "showInDock"),
+        if !quit, !AppPrefs.showInDock,
            !NSApp.windows.contains(where: { $0.isVisible && $0.title == "Remote Mounts" }) {
             NSApp.setActivationPolicy(.accessory)
         }

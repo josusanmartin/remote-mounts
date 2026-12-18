@@ -31,10 +31,12 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
                 .environmentObject(MountManager.shared)
         )
 
+        updateIcon()
+
         if let button = item.button {
             button.toolTip = "Remote Mounts — Click to manage mounts, or drop files here to send via Tailnet"
             let dropView = StatusDropOverlayView(frame: button.bounds)
-            dropView.autoresizingMask = [.width, .height]
+            dropView.translatesAutoresizingMaskIntoConstraints = false
             dropView.onClick = { [weak self] in self?.togglePopover() }
             dropView.onHoverChange = { [weak self] hovering in
                 self?.isDragHovering = hovering
@@ -47,6 +49,12 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
                 SendManager.shared.stageFiles(urls, anchor: anchor)
             }
             button.addSubview(dropView)
+            NSLayoutConstraint.activate([
+                dropView.leadingAnchor.constraint(equalTo: button.leadingAnchor),
+                dropView.trailingAnchor.constraint(equalTo: button.trailingAnchor),
+                dropView.topAnchor.constraint(equalTo: button.topAnchor),
+                dropView.bottomAnchor.constraint(equalTo: button.bottomAnchor),
+            ])
         }
 
         let refreshIcon: () -> Void = { [weak self] in

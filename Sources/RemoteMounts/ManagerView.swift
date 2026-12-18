@@ -61,7 +61,7 @@ struct ManagerView: View {
             NSApp.activate(ignoringOtherApps: true)
         }
         .onDisappear {
-            if !UserDefaults.standard.bool(forKey: "showInDock") { NSApp.setActivationPolicy(.accessory) }
+            if !AppPrefs.showInDock { NSApp.setActivationPolicy(.accessory) }
         }
     }
 
