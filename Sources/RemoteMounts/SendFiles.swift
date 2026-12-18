@@ -4,17 +4,11 @@ import SwiftUI
 import UniformTypeIdentifiers
 import UserNotifications
 
-enum SendMethod: String, CaseIterable, Identifiable {
-    case sftp
-    case taildrop
-
-    var id: String { rawValue }
-    var title: String {
-        switch self {
-        case .sftp: return "SFTP Folder"
-        case .taildrop: return "Taildrop"
-        }
-    }
+enum SendTransport: String {
+    /// Linux/SSH server on Tailnet: fast Taildrop + auto-place into chosen folder (with SFTP fallback).
+    case serverFolder
+    /// Non-SSH Tailnet device (Mac, iOS, Android, Windows): Taildrop straight to inbox.
+    case taildropInbox
 }
 
 struct SendDestination: Identifiable, Hashable {
@@ -35,9 +29,8 @@ struct SendDestination: Identifiable, Hashable {
     let isMounted: Bool
     let needsCustomUser: Bool
 
-    var supportsSFTP: Bool { sshHost != nil && group != .taildropDevice }
-    var supportsTaildrop: Bool { peer != nil }
-    var defaultMethod: SendMethod { supportsTaildrop ? .taildrop : .sftp }
+    var supportsFolderSelection: Bool { sshHost != nil && group != .taildropDevice }
+    var transport: SendTransport { supportsFolderSelection ? .serverFolder : .taildropInbox }
     var isOnline: Bool { peer?.online ?? true }
     var symbolName: String { peer?.symbolName ?? "server.rack" }
 
@@ -57,7 +50,7 @@ struct SendDestination: Identifiable, Hashable {
     }
 }
 
-/// Manages drag-and-drop file staging and active Tailnet upload jobs (SFTP & Taildrop).
+/// Manages drag-and-drop file staging and active Tailnet upload jobs.
 @MainActor
 final class SendManager: ObservableObject {
     static let shared = SendManager()
@@ -155,7 +148,7 @@ final class SendManager: ObservableObject {
             ))
         }
 
-        // 3. Other Tailnet devices (Macs, iOS, Android, Windows) via Taildrop
+        // 3. Other Tailnet devices (Macs, iOS, Android, Windows)
         for peer in ts.taildropOnlyPeers where !coveredPeerIDs.contains(peer.id) {
             coveredPeerIDs.insert(peer.id)
             result.append(SendDestination(
@@ -217,13 +210,12 @@ final class SendManager: ObservableObject {
         }
     }
 
-    func send(files: [URL], destination: SendDestination, method: SendMethod,
-              remotePath: String, customUser: String) {
+    func send(files: [URL], destination: SendDestination, remotePath: String, customUser: String) {
         guard !files.isEmpty else { return }
         lastDestinationID = destination.id
 
         var resolvedSSHHost = destination.sshHost
-        if method == .sftp, let peer = destination.peer, destination.needsCustomUser {
+        if destination.supportsFolderSelection, let peer = destination.peer, destination.needsCustomUser {
             let user = customUser.trimmingCharacters(in: .whitespacesAndNewlines)
             if !user.isEmpty {
                 TailscaleManager.shared.saveUser(user, for: peer)
@@ -232,14 +224,14 @@ final class SendManager: ObservableObject {
             }
         }
 
-        if method == .sftp {
+        if destination.supportsFolderSelection {
             recordRecentFolder(remotePath, for: destination.folderHistoryKey)
         }
 
         let job = UploadJob(
             files: files,
             destinationName: destination.name,
-            method: method,
+            transport: destination.transport,
             sshHost: resolvedSSHHost,
             useTailnet: destination.useTailnet,
             remotePath: normalizeRclonePath(remotePath),
@@ -259,7 +251,7 @@ final class SendManager: ObservableObject {
         let fresh = UploadJob(
             files: job.files,
             destinationName: job.destinationName,
-            method: job.method,
+            transport: job.transport,
             sshHost: job.sshHost,
             useTailnet: job.useTailnet,
             remotePath: job.remotePath,
@@ -285,15 +277,22 @@ final class UploadJob: ObservableObject, Identifiable {
         case starting
         case preparing(String)
         case sending
+        case finalizing(String)
         case done
         case failed(String)
         case cancelled
     }
 
+    private enum TaildropServerCapability: Sendable {
+        case direct       // `tailscale file get` works as current user (OperatorUser or root)
+        case viaSudo      // `sudo -n tailscale file get` works without password
+        case unavailable  // Fall back to SFTP
+    }
+
     nonisolated let id = UUID()
     let files: [URL]
     let destinationName: String
-    let method: SendMethod
+    let transport: SendTransport
     let sshHost: String?
     let useTailnet: Bool
     let remotePath: String
@@ -310,12 +309,12 @@ final class UploadJob: ObservableObject, Identifiable {
     private let runner = UploadProcessBox()
     private var speedSamples: [(time: Date, bytes: Int64)] = []
 
-    init(files: [URL], destinationName: String, method: SendMethod, sshHost: String?,
+    init(files: [URL], destinationName: String, transport: SendTransport, sshHost: String?,
          useTailnet: Bool, remotePath: String, displayRemotePath: String,
          taildropTarget: String?, mountConfigID: UUID?) {
         self.files = files
         self.destinationName = destinationName
-        self.method = method
+        self.transport = transport
         self.sshHost = sshHost
         self.useTailnet = useTailnet
         self.remotePath = remotePath
@@ -326,7 +325,7 @@ final class UploadJob: ObservableObject, Identifiable {
 
     var isActive: Bool {
         switch state {
-        case .starting, .preparing, .sending: return true
+        case .starting, .preparing, .sending, .finalizing: return true
         default: return false
         }
     }
@@ -336,24 +335,18 @@ final class UploadJob: ObservableObject, Identifiable {
         return "\(files.count) items (\(files[0].lastPathComponent), …)"
     }
 
-    var isSingleFolder: Bool {
-        guard files.count == 1 else { return false }
-        var isDir: ObjCBool = false
-        return FileManager.default.fileExists(atPath: files[0].path, isDirectory: &isDir) && isDir.boolValue
-    }
-
     var destinationSummary: String {
-        switch method {
-        case .sftp:
+        switch transport {
+        case .serverFolder:
             return "\(destinationName):\(displayRemotePath)"
-        case .taildrop:
-            return "\(destinationName) via Taildrop"
+        case .taildropInbox:
+            return "\(destinationName) · Tailnet"
         }
     }
 
     /// Remote path of the uploaded item(s) for copying into a terminal.
     var copyableRemotePath: String? {
-        guard method == .sftp else { return nil }
+        guard transport == .serverFolder else { return nil }
         let base = displayRemotePath
         if files.count == 1 {
             let name = files[0].lastPathComponent
@@ -364,8 +357,15 @@ final class UploadJob: ObservableObject, Identifiable {
     }
 
     var fraction: Double? {
-        guard case .sending = state, total > 0 else { return nil }
-        return min(1, Double(sent) / Double(total))
+        switch state {
+        case .sending:
+            guard total > 0 else { return nil }
+            return min(1, Double(sent) / Double(total))
+        case .finalizing:
+            return 1
+        default:
+            return nil
+        }
     }
 
     var percent: Int? {
@@ -399,11 +399,11 @@ final class UploadJob: ObservableObject, Identifiable {
             self.total = totalSize
             SendManager.shared.objectWillChange.send()
 
-            switch method {
-            case .sftp:
-                await runSFTP()
-            case .taildrop:
-                await runTaildrop()
+            switch transport {
+            case .serverFolder:
+                await runServerTransfer()
+            case .taildropInbox:
+                await runTaildropInbox()
             }
         }
     }
@@ -416,21 +416,294 @@ final class UploadJob: ObservableObject, Identifiable {
         }
     }
 
-    private func runSFTP() async {
+    // MARK: - Automatic server transfer (fast Taildrop + auto-place, SFTP fallback)
+
+    private func runServerTransfer() async {
         guard let host = sshHost, !host.isEmpty else {
             finish(.failure("No SSH host for \(destinationName)"))
             return
         }
-        guard let rclone = System.rclonePath else {
-            finish(.failure("rclone isn't installed — run “brew install rclone” in Terminal"))
-            return
-        }
-        state = .preparing("Checking SSH key…")
+        state = .preparing("Connecting to \(destinationName)…")
+        SendManager.shared.objectWillChange.send()
+
         guard await MountManager.shared.ensureUnlocked(host: host) else {
             finish(.failure("Your SSH key is locked — unlock it to send files"))
             return
         }
         if runner.isCancelled { finish(.cancelled); return }
+
+        // If the server is on Tailnet and can receive Taildrop into the target folder, use Taildrop
+        // (it bypasses SSH double-encryption & macOS utun, running ~2.6x faster on high-RTT links).
+        if useTailnet, let bin = TailscaleCLI.binaryPath, let target = taildropTarget, !target.isEmpty {
+            let capability = await Task.detached {
+                Self.checkTaildropReceiveCapability(host: host, useTailnet: self.useTailnet)
+            }.value
+            if runner.isCancelled { finish(.cancelled); return }
+            if capability != .unavailable {
+                await runFastTaildropToFolder(bin: bin, target: target, host: host, capability: capability)
+                return
+            }
+        }
+
+        // Seamless fallback when Taildrop receive isn't available on the server
+        await runSFTP(host: host)
+    }
+
+    private func runFastTaildropToFolder(
+        bin: String,
+        target: String,
+        host: String,
+        capability: TaildropServerCapability
+    ) async {
+        struct StagedItem: Sendable {
+            let localPath: String
+            let stagedName: String
+            let originalName: String
+            let isTarredFolder: Bool
+            let size: Int64
+        }
+
+        let files = self.files
+        let remoteBase = self.remotePath
+        let displayRemote = self.displayRemotePath
+        let useTailnet = self.useTailnet
+        let runner = self.runner
+        let batchTag = "__rm_\(UUID().uuidString.prefix(8).lowercased())__"
+
+        let outcome: UploadOutcome = await Task.detached {
+            let fm = FileManager.default
+            var tempDir: URL?
+            defer {
+                if let tempDir { try? fm.removeItem(at: tempDir) }
+            }
+
+            var items: [StagedItem] = []
+            for url in files {
+                if runner.isCancelled { return .cancelled }
+                var isDir: ObjCBool = false
+                guard fm.fileExists(atPath: url.path, isDirectory: &isDir) else {
+                    return .failure("“\(url.lastPathComponent)” no longer exists")
+                }
+                let origName = url.lastPathComponent
+                if isDir.boolValue {
+                    await MainActor.run {
+                        self.state = .preparing("Packing \(origName)…")
+                        SendManager.shared.objectWillChange.send()
+                    }
+                    let dir = tempDir ?? fm.temporaryDirectory.appendingPathComponent("rm-td-\(UUID().uuidString)")
+                    if tempDir == nil {
+                        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                        tempDir = dir
+                    }
+                    let tarName = batchTag + origName + ".tar"
+                    let tarURL = dir.appendingPathComponent(tarName)
+                    let parentDir = url.deletingLastPathComponent().path
+                    let (tcode, tout) = System.run(
+                        "/usr/bin/tar",
+                        ["-cf", tarURL.path, "-C", parentDir, origName],
+                        timeout: 300,
+                        environment: ["COPYFILE_DISABLE": "1"]
+                    )
+                    guard tcode == 0 else {
+                        return .failure("Couldn't pack “\(origName)”: \(tout.prefix(120))")
+                    }
+                    let size = Self.measureBytes([tarURL])
+                    items.append(StagedItem(localPath: tarURL.path, stagedName: tarName,
+                                            originalName: origName, isTarredFolder: true, size: size))
+                } else {
+                    let size = Self.measureBytes([url])
+                    items.append(StagedItem(localPath: url.path, stagedName: batchTag + origName,
+                                            originalName: origName, isTarredFolder: false, size: size))
+                }
+            }
+
+            if runner.isCancelled { return .cancelled }
+            let sendTotal = items.reduce(Int64(0)) { $0 + $1.size }
+            await MainActor.run {
+                self.total = sendTotal
+                self.state = .sending
+                SendManager.shared.objectWillChange.send()
+            }
+
+            var completedBytes: Int64 = 0
+            for item in items {
+                if runner.isCancelled { return .cancelled }
+                await MainActor.run {
+                    self.currentFileName = item.originalName
+                    SendManager.shared.objectWillChange.send()
+                }
+                let baseBytes = completedBytes
+                let itemSize = item.size
+                let (code, out) = Self.runTaildropPTY(
+                    bin: bin,
+                    args: ["file", "cp", "--update-interval=150ms", "--verbose",
+                           "--name", item.stagedName, item.localPath, "\(target):"],
+                    runner: runner
+                ) { pct in
+                    guard itemSize > 0 else { return }
+                    let fileBytes = Int64((Double(itemSize) * min(100.0, max(0.0, pct))) / 100.0)
+                    let totalSent = baseBytes + fileBytes
+                    Task { @MainActor in
+                        self.recordProgress(sent: totalSent)
+                    }
+                }
+
+                if runner.isCancelled { return .cancelled }
+                if code != 0 {
+                    let err = out.split(whereSeparator: \.isNewline)
+                        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                        .last(where: { !$0.isEmpty })
+                        ?? "Transfer failed (code \(code))"
+                    return .failure(err.count > 160 ? String(err.prefix(160)) + "…" : err)
+                }
+
+                completedBytes += itemSize
+                let doneBytes = completedBytes
+                await MainActor.run {
+                    self.recordProgress(sent: doneBytes)
+                }
+            }
+
+            // Move the received Taildrop file(s) from the server's inbox straight into the chosen folder
+            await MainActor.run {
+                self.state = .finalizing("Placing in \(displayRemote)…")
+                SendManager.shared.objectWillChange.send()
+            }
+
+            let placeErr = Self.placeTaildropFilesOnServer(
+                host: host,
+                useTailnet: useTailnet,
+                remoteBase: remoteBase,
+                batchTag: batchTag,
+                tarredNames: items.filter(\.isTarredFolder).map(\.stagedName),
+                expectedCount: items.count,
+                useSudo: capability == .viaSudo
+            )
+            if let placeErr {
+                return .failure(placeErr)
+            }
+            return .success
+        }.value
+
+        if case .success = outcome {
+            MountManager.shared.forgetCachedFolders(forHost: host)
+        }
+        finish(outcome)
+    }
+
+    private nonisolated static func checkTaildropReceiveCapability(
+        host: String,
+        useTailnet: Bool
+    ) -> TaildropServerCapability {
+        let cmd = """
+        command -v tailscale >/dev/null 2>&1 || exit 2
+        if [ "$(id -u)" = "0" ]; then echo __direct; exit 0; fi
+        op=$(tailscale debug prefs 2>/dev/null | sed -n 's/.*"OperatorUser" *: *"\\([^"]*\\)".*/\\1/p' | head -n 1)
+        if [ -n "$op" ] && [ "$op" = "$(id -un)" ]; then echo __direct; exit 0; fi
+        if sudo -n tailscale file get --help >/dev/null 2>&1; then echo __sudo; exit 0; fi
+        echo __noperm
+        """
+        let (code, out) = System.run("/usr/bin/ssh", System.quickSSHArgs(host, cmd, useTailnet: useTailnet), timeout: 12)
+        guard code == 0 else { return .unavailable }
+        if out.contains("__direct") { return .direct }
+        if out.contains("__sudo") { return .viaSudo }
+        return .unavailable
+    }
+
+    /// Runs `tailscale file get` into a temporary staging dir on the server, moves our tagged items
+    /// (stripping the tag and extracting tarred folders) into `remoteBase`, and preserves any
+    /// unrelated pre-existing inbox files by moving them to `~/Downloads`.
+    private nonisolated static func placeTaildropFilesOnServer(
+        host: String,
+        useTailnet: Bool,
+        remoteBase: String,
+        batchTag: String,
+        tarredNames: [String],
+        expectedCount: Int,
+        useSudo: Bool
+    ) -> String? {
+        let destExpr: String
+        if remoteBase.isEmpty {
+            destExpr = "\"$HOME\""
+        } else if remoteBase.hasPrefix("/") {
+            destExpr = System.shellQuote(remoteBase)
+        } else {
+            destExpr = "\"$HOME/\"\(System.shellQuote(remoteBase))"
+        }
+        let getCmd = useSudo
+            ? "sudo -n tailscale file get --conflict=rename \"$stage\""
+            : "tailscale file get --conflict=rename \"$stage\""
+        let chownCmd = useSudo
+            ? "sudo -n chown -R \"$(id -u):$(id -g)\" \"$stage\""
+            : ":"
+        let tarCheckBlock: String
+        if tarredNames.isEmpty {
+            tarCheckBlock = "is_tar=0"
+        } else {
+            let tarList = tarredNames.map { System.shellQuote($0) }.joined(separator: " ")
+            tarCheckBlock = """
+            is_tar=0
+            for t in \(tarList); do
+              if [ "$base" = "$t" ]; then is_tar=1; break; fi
+            done
+            """
+        }
+
+        let script = """
+        set -e
+        dest=\(destExpr)
+        mkdir -p -- "$dest" "$HOME/.cache"
+        stage=$(mktemp -d "$HOME/.cache/rm-taildrop.XXXXXX")
+        cleanup() { rm -rf -- "$stage"; }
+        trap cleanup EXIT
+        \(getCmd)
+        \(chownCmd)
+        moved=0
+        tag=\(System.shellQuote(batchTag))
+        for f in "$stage"/* "$stage"/.[!.]* "$stage"/..?*; do
+          [ -e "$f" ] || continue
+          base=$(basename -- "$f")
+          case "$base" in
+            "$tag"*)
+              \(tarCheckBlock)
+              if [ "$is_tar" = "1" ]; then
+                tar -xf "$f" -C "$dest"
+                rm -f -- "$f"
+              else
+                orig="${base#"$tag"}"
+                mv -f -- "$f" "$dest/$orig"
+              fi
+              moved=$((moved + 1))
+              ;;
+            *)
+              mkdir -p -- "$HOME/Downloads"
+              if [ -e "$HOME/Downloads/$base" ]; then
+                mv -f -- "$f" "$HOME/Downloads/${base}.taildrop"
+              else
+                mv -f -- "$f" "$HOME/Downloads/$base"
+              fi
+              ;;
+          esac
+        done
+        if [ "$moved" -lt \(expectedCount) ]; then
+          echo "Expected \(expectedCount) file(s) from Taildrop inbox, got $moved" >&2
+          exit 4
+        fi
+        """
+        let (code, out) = System.run("/usr/bin/ssh", System.quickSSHArgs(host, script, useTailnet: useTailnet), timeout: 120)
+        if code == 0 { return nil }
+        let msg = out.split(whereSeparator: \.isNewline).last.map(String.init)
+            ?? "Couldn't place file in \(remoteBase.isEmpty ? "~" : remoteBase)"
+        return msg.count > 160 ? String(msg.prefix(160)) + "…" : msg
+    }
+
+    // MARK: - SFTP fallback
+
+    private func runSFTP(host: String) async {
+        guard let rclone = System.rclonePath else {
+            finish(.failure("rclone isn't installed — run “brew install rclone” in Terminal"))
+            return
+        }
 
         let files = self.files
         let remoteBase = self.remotePath
@@ -478,6 +751,7 @@ final class UploadJob: ObservableObject, Identifiable {
                     "--sftp-sha1sum-command", "none",
                     "--sftp-connections", "8",
                     "--sftp-chunk-size", "255k",
+                    "--sftp-concurrency", "128",
                     "--use-json-log",
                     "--stats", "400ms",
                     "--stats-log-level", "NOTICE",
@@ -513,13 +787,15 @@ final class UploadJob: ObservableObject, Identifiable {
         finish(outcome)
     }
 
-    private func runTaildrop() async {
+    // MARK: - Taildrop inbox (Macs, phones, Windows)
+
+    private func runTaildropInbox() async {
         guard let bin = TailscaleCLI.binaryPath else {
             finish(.failure("Tailscale isn't installed"))
             return
         }
         guard let target = taildropTarget, !target.isEmpty else {
-            finish(.failure("No Taildrop target for \(destinationName)"))
+            finish(.failure("No Tailnet target for \(destinationName)"))
             return
         }
 
@@ -600,7 +876,7 @@ final class UploadJob: ObservableObject, Identifiable {
                     let err = outputText.split(whereSeparator: \.isNewline)
                         .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                         .last(where: { !$0.isEmpty })
-                        ?? "Taildrop failed (code \(code))"
+                        ?? "Transfer failed (code \(code))"
                     return .failure(err.count > 160 ? String(err.prefix(160)) + "…" : err)
                 }
 
@@ -615,6 +891,8 @@ final class UploadJob: ObservableObject, Identifiable {
 
         finish(outcome)
     }
+
+    // MARK: - Helpers
 
     private func finish(_ outcome: UploadOutcome) {
         switch outcome {
@@ -693,7 +971,6 @@ final class UploadJob: ObservableObject, Identifiable {
             return (-1, "Couldn't run tailscale: \(error.localizedDescription)")
         }
 
-        // Close our copy of the slave end so reading from master gets EOF/EIO when the child exits.
         Darwin.close(slaveFD)
         slaveFD = -1
 
@@ -838,7 +1115,6 @@ struct SendFilesView: View {
 
     @State private var search = ""
     @State private var selectedID: String?
-    @State private var method: SendMethod = .taildrop
     @State private var remotePath = "~"
     @State private var customUser = NSUserName()
     @State private var browsing = false
@@ -887,7 +1163,7 @@ struct SendFilesView: View {
             Divider()
             actionBar
         }
-        .frame(width: 470, height: 540)
+        .frame(width: 470, height: 520)
         .overlay {
             if dropHighlight {
                 RoundedRectangle(cornerRadius: 10)
@@ -940,7 +1216,7 @@ struct SendFilesView: View {
                 HStack {
                     Image(systemName: "arrow.down.doc")
                         .foregroundStyle(.secondary)
-                    Text("Drop files or folders here, or click Add Files…")
+                    Text("Drop files or folders here, or on the Dock icon")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
@@ -983,7 +1259,7 @@ struct SendFilesView: View {
 
     private var filesSummary: String {
         let count = sm.stagedFiles.count
-        if count == 0 { return "Drop files anywhere on this panel or the menu bar icon" }
+        if count == 0 { return "Drop files on this panel or the Remote Mounts Dock icon" }
         var s = count == 1 ? "1 item" : "\(count) items"
         if !hasDirectory && totalBytes > 0 { s += " · " + Format.bytes(totalBytes) }
         return s
@@ -1025,7 +1301,7 @@ struct SendFilesView: View {
             List(selection: $selectedID) {
                 destinationSection("Saved Servers", group: .savedServer)
                 destinationSection("Tailnet Servers", group: .tailnetServer)
-                destinationSection("Tailnet Devices (Taildrop)", group: .taildropDevice)
+                destinationSection("Other Tailnet Devices", group: .taildropDevice)
             }
             .listStyle(.inset(alternatesRowBackgrounds: true))
         }
@@ -1058,14 +1334,7 @@ struct SendFilesView: View {
                                 .lineLimit(1)
                         }
                         Spacer()
-                        if d.group == .taildropDevice {
-                            Text("Taildrop")
-                                .font(.caption2)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Capsule().fill(Color.secondary.opacity(0.14)))
-                                .foregroundStyle(.secondary)
-                        } else if d.isMounted {
+                        if d.isMounted {
                             Text("Mounted")
                                 .font(.caption2)
                                 .padding(.horizontal, 6)
@@ -1085,21 +1354,7 @@ struct SendFilesView: View {
     private var destinationOptions: some View {
         if let dest = selectedDestination {
             VStack(alignment: .leading, spacing: 10) {
-                if dest.supportsSFTP && dest.supportsTaildrop {
-                    HStack {
-                        Text("Send via").font(.callout).foregroundStyle(.secondary)
-                        Picker("", selection: $method) {
-                            Text("Taildrop").tag(SendMethod.taildrop)
-                            Text("SFTP Folder").tag(SendMethod.sftp)
-                        }
-                        .pickerStyle(.segmented)
-                        .labelsHidden()
-                        .frame(width: 200)
-                        Spacer()
-                    }
-                }
-
-                if method == .sftp && dest.supportsSFTP {
+                if dest.supportsFolderSelection {
                     if dest.needsCustomUser {
                         HStack(spacing: 8) {
                             Text("SSH user").font(.callout).foregroundStyle(.secondary).frame(width: 90, alignment: .leading)
@@ -1111,7 +1366,7 @@ struct SendFilesView: View {
                     }
 
                     HStack(spacing: 8) {
-                        Text("Remote folder").font(.callout).foregroundStyle(.secondary).frame(width: 90, alignment: .leading)
+                        Text("Destination").font(.callout).foregroundStyle(.secondary).frame(width: 82, alignment: .leading)
                         TextField("~", text: $remotePath)
                             .textFieldStyle(.roundedBorder)
                         Button("Browse…") { browsing = true }
@@ -1144,7 +1399,9 @@ struct SendFilesView: View {
                     HStack(alignment: .top, spacing: 8) {
                         Image(systemName: "arrow.triangle.2.circlepath.circle")
                             .foregroundStyle(.secondary)
-                        Text(taildropHint(for: dest))
+                        Text(hasDirectory
+                             ? "Sends straight to \(dest.name) over your Tailnet. Folders are zipped automatically."
+                             : "Sends straight to \(dest.name)'s Tailnet inbox.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -1170,15 +1427,7 @@ struct SendFilesView: View {
             Spacer()
             Button(sendButtonLabel) {
                 guard let dest = selectedDestination else { return }
-                let chosenMethod: SendMethod
-                if method == .taildrop && dest.supportsTaildrop {
-                    chosenMethod = .taildrop
-                } else if dest.supportsSFTP {
-                    chosenMethod = .sftp
-                } else {
-                    chosenMethod = .taildrop
-                }
-                sm.send(files: sm.stagedFiles, destination: dest, method: chosenMethod,
+                sm.send(files: sm.stagedFiles, destination: dest,
                         remotePath: remotePath, customUser: customUser)
             }
             .buttonStyle(.borderedProminent)
@@ -1186,14 +1435,6 @@ struct SendFilesView: View {
             .disabled(sm.stagedFiles.isEmpty || selectedDestination == nil)
         }
         .padding(14)
-    }
-
-    private func taildropHint(for dest: SendDestination) -> String {
-        let zipNote = hasDirectory ? " Folders are zipped automatically." : ""
-        if dest.peer?.isLinuxServer == true {
-            return "Sends via Taildrop to \(dest.name) (receive on the server with `tailscale file get <dir>`, or switch to SFTP Folder).\(zipNote)"
-        }
-        return "Sends straight to \(dest.name)'s Taildrop inbox via Tailscale.\(zipNote)"
     }
 
     private var sendButtonLabel: String {
@@ -1204,7 +1445,7 @@ struct SendFilesView: View {
     }
 
     private func effectiveSSHHost(for dest: SendDestination) -> String? {
-        guard dest.supportsSFTP else { return nil }
+        guard dest.supportsFolderSelection else { return nil }
         if dest.needsCustomUser, let peer = dest.peer {
             let u = customUser.trimmingCharacters(in: .whitespacesAndNewlines)
             let addr = peer.dnsName.isEmpty ? peer.tailnetAddress : peer.dnsName
@@ -1239,7 +1480,6 @@ struct SendFilesView: View {
 
     private func applyDefaultsForSelection() {
         guard let dest = selectedDestination else { return }
-        method = dest.defaultMethod
         if let recent = sm.recentFolders(for: dest.folderHistoryKey).first {
             remotePath = recent
         } else {

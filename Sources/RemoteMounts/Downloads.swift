@@ -449,7 +449,7 @@ struct UploadRow: View {
     @ViewBuilder
     private var actionButtons: some View {
         switch job.state {
-        case .starting, .preparing, .sending:
+        case .starting, .preparing, .sending, .finalizing:
             HoverIconButton(systemImage: "xmark", help: "Stop sending") { job.cancel() }
         case .done:
             HStack(spacing: 4) {
@@ -485,6 +485,8 @@ struct UploadRow: View {
         case .starting:
             return "Starting…"
         case .preparing(let msg):
+            return msg
+        case .finalizing(let msg):
             return msg
         case .sending:
             if job.total == 0 {

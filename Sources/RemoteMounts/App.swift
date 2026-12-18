@@ -136,7 +136,7 @@ final class WindowCoordinator: NSObject, NSWindowDelegate {
             panel = existing
         } else {
             let p = NSPanel(
-                contentRect: NSRect(x: 0, y: 0, width: 470, height: 540),
+                contentRect: NSRect(x: 0, y: 0, width: 470, height: 520),
                 styleMask: [.titled, .closable],
                 backing: .buffered,
                 defer: false
