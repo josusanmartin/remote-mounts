@@ -36,7 +36,7 @@ struct SendDestination: Identifiable, Hashable {
 
     var supportsSFTP: Bool { sshHost != nil && group != .taildropDevice }
     var supportsTaildrop: Bool { peer != nil }
-    var defaultMethod: SendMethod { supportsSFTP ? .sftp : .taildrop }
+    var defaultMethod: SendMethod { supportsTaildrop ? .taildrop : .sftp }
     var isOnline: Bool { peer?.online ?? true }
     var symbolName: String { peer?.symbolName ?? "server.rack" }
 
@@ -753,7 +753,7 @@ struct SendFilesView: View {
 
     @State private var search = ""
     @State private var selectedID: String?
-    @State private var method: SendMethod = .sftp
+    @State private var method: SendMethod = .taildrop
     @State private var remotePath = "~"
     @State private var customUser = NSUserName()
     @State private var browsing = false
@@ -1004,8 +1004,8 @@ struct SendFilesView: View {
                     HStack {
                         Text("Send via").font(.callout).foregroundStyle(.secondary)
                         Picker("", selection: $method) {
-                            Text("SFTP Folder").tag(SendMethod.sftp)
                             Text("Taildrop").tag(SendMethod.taildrop)
+                            Text("SFTP Folder").tag(SendMethod.sftp)
                         }
                         .pickerStyle(.segmented)
                         .labelsHidden()
@@ -1056,14 +1056,13 @@ struct SendFilesView: View {
                         }
                     }
                 } else {
-                    HStack(spacing: 8) {
+                    HStack(alignment: .top, spacing: 8) {
                         Image(systemName: "arrow.triangle.2.circlepath.circle")
                             .foregroundStyle(.secondary)
-                        Text(hasDirectory
-                             ? "Sends to \(dest.name)'s Taildrop inbox. Folders will be zipped automatically."
-                             : "Sends straight to \(dest.name)'s Taildrop inbox via Tailscale.")
+                        Text(taildropHint(for: dest))
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
             }
@@ -1086,7 +1085,14 @@ struct SendFilesView: View {
             Spacer()
             Button(sendButtonLabel) {
                 guard let dest = selectedDestination else { return }
-                let chosenMethod: SendMethod = (method == .sftp && dest.supportsSFTP) ? .sftp : .taildrop
+                let chosenMethod: SendMethod
+                if method == .taildrop && dest.supportsTaildrop {
+                    chosenMethod = .taildrop
+                } else if dest.supportsSFTP {
+                    chosenMethod = .sftp
+                } else {
+                    chosenMethod = .taildrop
+                }
                 sm.send(files: sm.stagedFiles, destination: dest, method: chosenMethod,
                         remotePath: remotePath, customUser: customUser)
             }
@@ -1095,6 +1101,14 @@ struct SendFilesView: View {
             .disabled(sm.stagedFiles.isEmpty || selectedDestination == nil)
         }
         .padding(14)
+    }
+
+    private func taildropHint(for dest: SendDestination) -> String {
+        let zipNote = hasDirectory ? " Folders are zipped automatically." : ""
+        if dest.peer?.isLinuxServer == true {
+            return "Sends via Taildrop to \(dest.name) (receive on the server with `tailscale file get <dir>`, or switch to SFTP Folder).\(zipNote)"
+        }
+        return "Sends straight to \(dest.name)'s Taildrop inbox via Tailscale.\(zipNote)"
     }
 
     private var sendButtonLabel: String {
