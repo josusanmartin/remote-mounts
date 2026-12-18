@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import SwiftUI
 import UniformTypeIdentifiers
 import UserNotifications
@@ -307,6 +308,7 @@ final class UploadJob: ObservableObject, Identifiable {
     @Published private(set) var currentFileName: String?
 
     private let runner = UploadProcessBox()
+    private var speedSamples: [(time: Date, bytes: Int64)] = []
 
     init(files: [URL], destinationName: String, method: SendMethod, sshHost: String?,
          useTailnet: Bool, remotePath: String, displayRemotePath: String,
@@ -366,9 +368,29 @@ final class UploadJob: ObservableObject, Identifiable {
         return min(1, Double(sent) / Double(total))
     }
 
+    var percent: Int? {
+        fraction.map { Int(($0 * 100).rounded()) }
+    }
+
     var secondsLeft: Double? {
         guard case .sending = state, speed > 0, total > sent else { return nil }
         return Double(total - sent) / speed
+    }
+
+    private func recordProgress(sent newSent: Int64, reportedSpeed: Double? = nil) {
+        let clamped = total > 0 ? min(total, max(sent, newSent)) : max(sent, newSent)
+        sent = clamped
+        let now = Date()
+        speedSamples.append((now, clamped))
+        speedSamples.removeAll { now.timeIntervalSince($0.time) > 4 }
+        if let reportedSpeed, reportedSpeed > 0 {
+            speed = reportedSpeed
+        } else if let first = speedSamples.first, now.timeIntervalSince(first.time) > 0.3 {
+            let dt = now.timeIntervalSince(first.time)
+            let delta = clamped - first.bytes
+            if delta > 0 { speed = Double(delta) / dt }
+        }
+        SendManager.shared.objectWillChange.send()
     }
 
     func start() {
@@ -465,9 +487,7 @@ final class UploadJob: ObservableObject, Identifiable {
                 let (code, lastError) = Self.runRclone(rclone: rclone, args: args, runner: runner) { bytes, speed in
                     let totalSent = baseBytes + bytes
                     Task { @MainActor in
-                        self.sent = totalSent
-                        self.speed = speed
-                        SendManager.shared.objectWillChange.send()
+                        self.recordProgress(sent: totalSent, reportedSpeed: speed)
                     }
                 }
 
@@ -481,8 +501,7 @@ final class UploadJob: ObservableObject, Identifiable {
                 completedBytes += itemSize
                 let doneBytes = completedBytes
                 await MainActor.run {
-                    self.sent = doneBytes
-                    SendManager.shared.objectWillChange.send()
+                    self.recordProgress(sent: doneBytes)
                 }
             }
             return .success
@@ -551,47 +570,47 @@ final class UploadJob: ObservableObject, Identifiable {
                 SendManager.shared.objectWillChange.send()
             }
 
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: bin)
-            p.arguments = ["file", "cp", "--verbose"] + toSend + ["\(target):"]
-            p.standardInput = FileHandle.nullDevice
-            let pipe = Pipe()
-            p.standardOutput = pipe
-            p.standardError = pipe
-            runner.setProcess(p)
-            do {
-                try p.run()
-            } catch {
-                return .failure("Couldn't run tailscale: \(error.localizedDescription)")
-            }
+            var completedBytes: Int64 = 0
+            for path in toSend {
+                if runner.isCancelled { return .cancelled }
+                let itemURL = URL(fileURLWithPath: path)
+                let itemSize = Self.measureBytes([itemURL])
+                let itemName = itemURL.lastPathComponent
+                await MainActor.run {
+                    self.currentFileName = itemName
+                    SendManager.shared.objectWillChange.send()
+                }
 
-            var outputText = ""
-            let handle = pipe.fileHandleForReading
-            while true {
-                let data = handle.availableData
-                if data.isEmpty { break }
-                if let chunk = String(data: data, encoding: .utf8) {
-                    outputText += chunk
-                    // Parse percentage if Tailscale prints progress like "42%"
-                    if let pct = Self.parsePercent(chunk), sendTotal > 0 {
-                        let bytes = Int64(Double(sendTotal) * pct / 100.0)
-                        await MainActor.run {
-                            self.sent = max(self.sent, bytes)
-                            SendManager.shared.objectWillChange.send()
-                        }
+                let baseBytes = completedBytes
+                let (code, outputText) = Self.runTaildropPTY(
+                    bin: bin,
+                    args: ["file", "cp", "--update-interval=150ms", "--verbose", path, "\(target):"],
+                    runner: runner
+                ) { pct in
+                    guard itemSize > 0 else { return }
+                    let fileBytes = Int64((Double(itemSize) * min(100.0, max(0.0, pct))) / 100.0)
+                    let totalSent = baseBytes + fileBytes
+                    Task { @MainActor in
+                        self.recordProgress(sent: totalSent)
                     }
                 }
-            }
-            p.waitUntilExit()
-            runner.clearProcess()
 
-            if runner.isCancelled { return .cancelled }
-            if p.terminationStatus == 0 {
-                return .success
+                if runner.isCancelled { return .cancelled }
+                if code != 0 {
+                    let err = outputText.split(whereSeparator: \.isNewline)
+                        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                        .last(where: { !$0.isEmpty })
+                        ?? "Taildrop failed (code \(code))"
+                    return .failure(err.count > 160 ? String(err.prefix(160)) + "…" : err)
+                }
+
+                completedBytes += itemSize
+                let doneBytes = completedBytes
+                await MainActor.run {
+                    self.recordProgress(sent: doneBytes)
+                }
             }
-            let err = outputText.split(whereSeparator: \.isNewline).last.map(String.init)
-                ?? "Taildrop failed (code \(p.terminationStatus))"
-            return .failure(err.count > 160 ? String(err.prefix(160)) + "…" : err)
+            return .success
         }.value
 
         finish(outcome)
@@ -635,6 +654,72 @@ final class UploadJob: ObservableObject, Identifiable {
         guard let r = text.range(of: #"(\d+(?:\.\d+)?)%"#, options: [.regularExpression, .backwards]) else { return nil }
         let num = text[r].dropLast()
         return Double(num)
+    }
+
+    /// Runs `tailscale file cp` attached to a PTY so `isatty(stderr)` is true and Tailscale
+    /// emits live percentage updates (e.g. `42.50%`) every `--update-interval`.
+    private nonisolated static func runTaildropPTY(
+        bin: String,
+        args: [String],
+        runner: UploadProcessBox,
+        onPercent: @escaping @Sendable (Double) -> Void
+    ) -> (Int32, String) {
+        var masterFD: Int32 = -1
+        var slaveFD: Int32 = -1
+        var ws = winsize(ws_row: 24, ws_col: 120, ws_xpixel: 0, ws_ypixel: 0)
+        guard openpty(&masterFD, &slaveFD, nil, nil, &ws) == 0 else {
+            return (-1, "Couldn't allocate PTY for Taildrop progress")
+        }
+        defer {
+            if masterFD >= 0 { Darwin.close(masterFD) }
+            if slaveFD >= 0 { Darwin.close(slaveFD) }
+        }
+
+        let slaveHandle = FileHandle(fileDescriptor: slaveFD, closeOnDealloc: false)
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: bin)
+        p.arguments = args
+        var env = ProcessInfo.processInfo.environment
+        env["TERM"] = "xterm-256color"
+        p.environment = env
+        p.standardInput = FileHandle.nullDevice
+        p.standardOutput = slaveHandle
+        p.standardError = slaveHandle
+        runner.setProcess(p)
+        do {
+            try p.run()
+        } catch {
+            runner.clearProcess()
+            return (-1, "Couldn't run tailscale: \(error.localizedDescription)")
+        }
+
+        // Close our copy of the slave end so reading from master gets EOF/EIO when the child exits.
+        Darwin.close(slaveFD)
+        slaveFD = -1
+
+        var outputText = ""
+        var recentTail = ""
+        var buf = [UInt8](repeating: 0, count: 4096)
+        while true {
+            let n = Darwin.read(masterFD, &buf, buf.count)
+            if n > 0 {
+                let chunk = String(decoding: buf[0..<n], as: UTF8.self)
+                outputText += chunk
+                let window = recentTail + chunk
+                if let pct = Self.parsePercent(window) {
+                    onPercent(pct)
+                }
+                recentTail = String(window.suffix(64))
+            } else if n == 0 {
+                break
+            } else {
+                if errno == EINTR { continue }
+                break
+            }
+        }
+        p.waitUntilExit()
+        runner.clearProcess()
+        return (p.terminationStatus, outputText)
     }
 
     private nonisolated static func measureBytes(_ urls: [URL]) -> Int64 {

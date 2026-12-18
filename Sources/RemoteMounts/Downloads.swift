@@ -490,7 +490,9 @@ struct UploadRow: View {
             if job.total == 0 {
                 return job.sent == 0 ? "Sending…" : "\(Format.bytes(job.sent)) sent"
             }
-            var parts = ["\(Format.bytes(job.sent)) of \(Format.bytes(job.total))"]
+            var parts: [String] = []
+            if let pct = job.percent { parts.append("\(pct)%") }
+            parts.append("\(Format.bytes(job.sent)) of \(Format.bytes(job.total))")
             if job.speed > 0 { parts.append(Format.speed(job.speed)) }
             if let s = job.secondsLeft { parts.append(DownloadRow.timeLeft(s)) }
             return parts.joined(separator: " · ")
@@ -570,7 +572,9 @@ struct DownloadRow: View {
             if d.total == 0 {
                 return d.copied == 0 ? "Looking through the folder…" : "\(Format.bytes(d.copied)) so far"
             }
-            var parts = ["\(Format.bytes(d.copied)) of \(Format.bytes(d.total))"]
+            var parts: [String] = []
+            if let f = d.fraction { parts.append("\(Int((f * 100).rounded()))%") }
+            parts.append("\(Format.bytes(d.copied)) of \(Format.bytes(d.total))")
             if d.speed > 0 { parts.append(Format.speed(d.speed)) }
             if let s = d.secondsLeft { parts.append(Self.timeLeft(s)) }
             return parts.joined(separator: " · ")

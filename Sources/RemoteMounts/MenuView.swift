@@ -195,12 +195,16 @@ struct MenuView: View {
                          : "Sending \(active.count) transfers via Tailnet")
                         .font(.system(size: 12, weight: .medium)).lineLimit(1).truncationMode(.middle)
                     if total > 0 {
-                        ProgressView(value: min(1, Double(sent) / Double(total))).controlSize(.small)
+                        let frac = min(1, Double(sent) / Double(total))
+                        ProgressView(value: frac).controlSize(.small)
+                        Text("\(Int((frac * 100).rounded()))% · \(Format.bytes(sent)) of \(Format.bytes(total))"
+                             + (speed > 0 ? " · " + Format.speed(speed) : ""))
+                            .font(.caption).foregroundStyle(.secondary).monospacedDigit()
                     } else {
                         ProgressView().progressViewStyle(.linear).controlSize(.small)
+                        Text("Sending…")
+                            .font(.caption).foregroundStyle(.secondary)
                     }
-                    Text("\(Format.bytes(sent)) of \(Format.bytes(total))" + (speed > 0 ? " · " + Format.speed(speed) : ""))
-                        .font(.caption).foregroundStyle(.secondary).monospacedDigit()
                 }
             }
             .padding(.horizontal, 14)
