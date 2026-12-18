@@ -79,6 +79,9 @@ struct MountActions: View {
         let status = m.status(id)
         Button("Open in Finder") { m.mountAndOpen(id) }
         Button("Open in Terminal") { m.openTerminal(id) }
+        Button("Send Files…") {
+            SendManager.shared.chooseFilesAndSend(preselectDestinationID: "mount:\(id.uuidString)")
+        }
         Button("Copy Local Path") { m.copyPath(id) }
         Divider()
         if m.isWanted(id) || status.isUp {

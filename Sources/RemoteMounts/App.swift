@@ -8,55 +8,196 @@ struct RemoteMountsApp: App {
     @ObservedObject private var manager = MountManager.shared
 
     var body: some Scene {
-        MenuBarExtra {
-            MenuView().environmentObject(manager)
-        } label: {
-            MenuBarLabel(manager: manager)
-        }
-        .menuBarExtraStyle(.window)
-
-        Window("Remote Mounts", id: "manager") {
-            ManagerView().environmentObject(manager)
-        }
-        .defaultLaunchBehavior(.suppressed)
-        .windowResizability(.contentMinSize)
-        .defaultSize(width: 860, height: 640)
-        .commands {
-            CommandGroup(replacing: .newItem) {
-                Button("Add Server…") { manager.showAddSheet = true }
-                    .keyboardShortcut("n")
-            }
-        }
-
         Settings {
             SettingsView().environmentObject(manager)
         }
-
-        Window("Downloads", id: "downloads") {
-            DownloadsView()
+        .commands {
+            CommandGroup(replacing: .newItem) {
+                Button("Add Server…") {
+                    manager.showAddSheet = true
+                    manager.showManagerWindow?()
+                }
+                .keyboardShortcut("n")
+                Button("Send Files via Tailnet…") {
+                    SendManager.shared.chooseFilesAndSend()
+                }
+                .keyboardShortcut("u")
+            }
         }
-        .defaultLaunchBehavior(.suppressed)
-        .restorationBehavior(.disabled)
-        .windowResizability(.contentSize)
-        .defaultPosition(.topTrailing)
-        .windowLevel(.floating)
+    }
+}
 
-        Window("Unlock SSH Key", id: "unlock") {
-            UnlockKeyView().environmentObject(manager)
-        }
-        .defaultLaunchBehavior(.suppressed)
-        .restorationBehavior(.disabled)
-        .windowResizability(.contentSize)
-        .windowLevel(.floating)
+@MainActor
+final class WindowCoordinator: NSObject, NSWindowDelegate {
+    static let shared = WindowCoordinator()
 
-        #if DEBUG
-        // RM_MENU_PREVIEW=1 shows the menu bar panel in a normal window, for screenshots
-        Window("Menu Preview", id: "menu-preview") {
-            MenuView().environmentObject(manager)
+    private var managerWindow: NSWindow?
+    private var settingsWindow: NSWindow?
+    private var transfersWindow: NSWindow?
+    private var unlockWindow: NSWindow?
+    private var sendWindow: NSPanel?
+
+    func wire() {
+        let m = MountManager.shared
+        m.showManagerWindow = { [weak self] in
+            StatusBarController.shared.closePopover()
+            self?.openManager()
         }
-        .defaultLaunchBehavior(ProcessInfo.processInfo.environment["RM_MENU_PREVIEW"] != nil ? .presented : .suppressed)
-        .windowResizability(.contentSize)
-        #endif
+        m.showSettingsWindow = { [weak self] in
+            StatusBarController.shared.closePopover()
+            self?.openSettings()
+        }
+        m.showUnlockWindow = { [weak self] in
+            self?.openUnlock()
+        }
+        DownloadManager.shared.showWindow = { [weak self] in
+            self?.openTransfers(activate: false)
+        }
+        SendManager.shared.showTransfersWindow = { [weak self] in
+            self?.openTransfers(activate: false)
+        }
+        SendManager.shared.showSendWindow = { [weak self] anchor in
+            StatusBarController.shared.closePopover()
+            self?.openSend(near: anchor)
+        }
+        SendManager.shared.closeSendWindow = { [weak self] in
+            self?.sendWindow?.orderOut(nil)
+        }
+    }
+
+    func openManager() {
+        let w = managerWindow ?? makeWindow(
+            title: "Remote Mounts",
+            size: NSSize(width: 860, height: 640),
+            style: [.titled, .closable, .miniaturizable, .resizable],
+            rootView: ManagerView().environmentObject(MountManager.shared)
+        )
+        managerWindow = w
+        w.minSize = NSSize(width: 780, height: 560)
+        w.delegate = self
+        NSApp.setActivationPolicy(.regular)
+        w.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func openSettings() {
+        let w = settingsWindow ?? makeWindow(
+            title: "Settings",
+            size: NSSize(width: 480, height: 520),
+            style: [.titled, .closable],
+            rootView: SettingsView().environmentObject(MountManager.shared)
+        )
+        settingsWindow = w
+        w.delegate = self
+        w.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func openTransfers(activate: Bool) {
+        let w = transfersWindow ?? makeWindow(
+            title: "Transfers",
+            size: NSSize(width: 440, height: 260),
+            style: [.titled, .closable, .miniaturizable],
+            rootView: DownloadsView()
+        )
+        if transfersWindow == nil {
+            w.level = .floating
+            w.hidesOnDeactivate = false
+            positionTopRight(w)
+            transfersWindow = w
+        }
+        w.orderFrontRegardless()
+        if activate {
+            w.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        }
+    }
+
+    func openUnlock() {
+        let w = unlockWindow ?? makeWindow(
+            title: "Unlock SSH Key",
+            size: NSSize(width: 440, height: 260),
+            style: [.titled, .closable],
+            rootView: UnlockKeyView().environmentObject(MountManager.shared)
+        )
+        if unlockWindow == nil {
+            w.level = .floating
+            w.hidesOnDeactivate = false
+            w.center()
+            unlockWindow = w
+        }
+        w.orderFrontRegardless()
+        if NSApp.isActive { w.makeKey() }
+    }
+
+    func openSend(near anchor: NSRect?) {
+        let panel: NSPanel
+        if let existing = sendWindow {
+            panel = existing
+        } else {
+            let p = NSPanel(
+                contentRect: NSRect(x: 0, y: 0, width: 470, height: 540),
+                styleMask: [.titled, .closable, .nonactivatingPanel],
+                backing: .buffered,
+                defer: false
+            )
+            p.title = "Send via Tailnet"
+            p.isReleasedWhenClosed = false
+            p.level = .floating
+            p.hidesOnDeactivate = false
+            p.isFloatingPanel = true
+            p.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+            p.contentViewController = NSHostingController(rootView: SendFilesView())
+            sendWindow = p
+            panel = p
+        }
+
+        if let anchor {
+            positionBelowStatusItem(panel, anchor: anchor)
+        } else if !panel.isVisible {
+            panel.center()
+        }
+        panel.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard let closed = notification.object as? NSWindow, closed === managerWindow else { return }
+        if !UserDefaults.standard.bool(forKey: "showInDock") {
+            NSApp.setActivationPolicy(.accessory)
+        }
+    }
+
+    private func makeWindow<V: View>(title: String, size: NSSize, style: NSWindow.StyleMask, rootView: V) -> NSWindow {
+        let w = NSWindow(
+            contentRect: NSRect(origin: .zero, size: size),
+            styleMask: style,
+            backing: .buffered,
+            defer: false
+        )
+        w.title = title
+        w.isReleasedWhenClosed = false
+        w.contentViewController = NSHostingController(rootView: rootView)
+        w.center()
+        return w
+    }
+
+    private func positionTopRight(_ w: NSWindow) {
+        guard let screen = NSScreen.main ?? NSScreen.screens.first else { w.center(); return }
+        let vf = screen.visibleFrame
+        let x = vf.maxX - w.frame.width - 18
+        let y = vf.maxY - w.frame.height - 18
+        w.setFrameOrigin(NSPoint(x: x, y: y))
+    }
+
+    private func positionBelowStatusItem(_ w: NSWindow, anchor: NSRect) {
+        let screen = NSScreen.screens.first { $0.frame.intersects(anchor) } ?? NSScreen.main ?? NSScreen.screens.first
+        let vf = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        var x = anchor.midX - w.frame.width / 2
+        x = max(vf.minX + 12, min(x, vf.maxX - w.frame.width - 12))
+        var y = anchor.minY - w.frame.height - 8
+        y = max(vf.minY + 12, min(y, vf.maxY - w.frame.height - 8))
+        w.setFrameOrigin(NSPoint(x: x, y: y))
     }
 }
 
@@ -77,6 +218,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         let center = UNUserNotificationCenter.current()
         center.delegate = self
         center.requestAuthorization(options: [.alert, .sound]) { _, _ in }
+
+        WindowCoordinator.shared.wire()
+        StatusBarController.shared.install()
+        _ = TailscaleManager.shared
+
         // So Terminal's ssh finds keys unlocked earlier with "Remember in my Keychain" after a restart, too
         DispatchQueue.global(qos: .utility).async { SSHKeys.loadFromKeychain() }
         if ITermIntegration.isEnabled { ITermIntegration.linkScript() }
@@ -86,11 +232,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         NSAppleEventManager.shared().setEventHandler(self, andSelector: #selector(handleURL(_:reply:)),
                                                      forEventClass: AEEventClass(kInternetEventClass),
                                                      andEventID: AEEventID(kAEGetURL))
+
+        // A mount at launch may have asked for an SSH key passphrase before windows were wired
+        if MountManager.shared.unlockRequest != nil { MountManager.shared.showUnlockWindow?() }
+
         if MountManager.shared.configs.isEmpty {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
                 MountManager.shared.showAddSheet = true
                 MountManager.shared.showManagerWindow?()
             }
+        }
+    }
+
+    /// Files or folders dropped onto the Dock icon (or opened with Remote Mounts) open Send via Tailnet.
+    func application(_ application: NSApplication, open urls: [URL]) {
+        let files = urls.filter(\.isFileURL)
+        if !files.isEmpty {
+            SendManager.shared.stageFiles(files, anchor: nil)
+        }
+        for u in urls where u.scheme == "remotemounts" {
+            DownloadManager.shared.handle(u)
         }
     }
 
@@ -119,7 +280,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         // numbers can be a couple of seconds old and miss a file that was just saved
         System.flushWrites()
         let silent = manager.refreshStatsNow()
-        guard manager.totalPendingUploads > 0 || !silent.isEmpty else { return .terminateNow }
+        let activeDirectUploads = SendManager.shared.activeUploads.count
+        guard manager.totalPendingUploads > 0 || activeDirectUploads > 0 || !silent.isEmpty else { return .terminateNow }
         guard quitAlert == nil else { return .terminateLater }
 
         let alert = NSAlert()
@@ -130,7 +292,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         alert.buttons[0].action = #selector(cancelQuit)
         alert.buttons[1].target = self
         alert.buttons[1].action = #selector(quitNow)
-        updateQuitText(alert, pending: max(manager.totalPendingUploads, 1))
+        updateQuitText(alert, pending: max(manager.totalPendingUploads + activeDirectUploads, 1))
         // Alert panels hide while their app is inactive, and macOS won't bring a background app
         // forward, so keep it visible and floating above everything else
         alert.window.hidesOnDeactivate = false
@@ -148,7 +310,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             MainActor.assumeIsolated {
                 guard let self, let alert = self.quitAlert else { return }
                 let silent = manager.refreshStatsNow()
-                let left = manager.totalPendingUploads
+                let left = manager.totalPendingUploads + SendManager.shared.activeUploads.count
                 // Two empty readings in a row, so a file between upload steps isn't missed
                 emptyReadings = left == 0 && silent.isEmpty ? emptyReadings + 1 : 0
                 if emptyReadings >= 2 {
@@ -164,9 +326,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     }
 
     private func updateQuitText(_ alert: NSAlert, pending: Int) {
-        alert.informativeText = "\(pending) file\(pending == 1 ? " is" : "s are") still uploading. "
+        alert.informativeText = "\(pending) transfer\(pending == 1 ? " is" : "s are") still uploading. "
             + "Remote Mounts will quit as soon as \(pending == 1 ? "it's" : "they're") done.\n\n"
-            + "If you quit now, the uploads resume the next time you mount."
+            + "If you quit now, mount uploads resume the next time you mount."
         alert.layout()
     }
 
@@ -186,6 +348,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        SendManager.shared.activeUploads.forEach { $0.cancel() }
         MountManager.shared.shutdown()
     }
 
@@ -200,42 +363,3 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         completionHandler()
     }
 }
-
-struct MenuBarLabel: View {
-    @ObservedObject var manager: MountManager
-    @ObservedObject private var downloads = DownloadManager.shared
-    @Environment(\.openWindow) private var openWindow
-    @Environment(\.openSettings) private var openSettings
-
-    var body: some View {
-        Image(systemName: symbol)
-            .onAppear {
-                manager.showManagerWindow = {
-                    openWindow(id: "manager")
-                    NSApp.activate(ignoringOtherApps: true)
-                }
-                manager.showSettingsWindow = {
-                    NSApp.activate(ignoringOtherApps: true)
-                    openSettings()
-                }
-                manager.showUnlockWindow = { openWindow(id: "unlock") }
-                downloads.showWindow = {
-                    openWindow(id: "downloads")
-                    // On top of iTerm2, without taking the keyboard from it
-                    DispatchQueue.main.async {
-                        NSApp.windows.first { $0.title == "Downloads" }?.orderFrontRegardless()
-                    }
-                }
-                // A mount at launch may have asked before this view existed
-                if manager.unlockRequest != nil { manager.showUnlockWindow?() }
-            }
-    }
-
-    private var symbol: String {
-        if manager.anyFailed { return "externaldrive.badge.exclamationmark" }
-        if !downloads.active.isEmpty { return "arrow.down.circle" }
-        return manager.anyMounted ? "externaldrive.fill.badge.checkmark" : "externaldrive"
-    }
-}
-
-

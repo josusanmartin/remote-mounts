@@ -27,6 +27,14 @@ struct ManagerView: View {
         .frame(minWidth: 780, minHeight: 560)
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
+                Button {
+                    SendManager.shared.chooseFilesAndSend(
+                        preselectDestinationID: m.selection.map { "mount:\($0.uuidString)" }
+                    )
+                } label: { Label("Send Files", systemImage: "paperplane") }
+                    .help("Send files via Tailnet (⌘U)")
+            }
+            ToolbarItem(placement: .primaryAction) {
                 Button { m.showAddSheet = true } label: { Label("Add Server", systemImage: "plus") }
                     .help("Add a server (⌘N)")
             }
@@ -130,6 +138,7 @@ private struct SidebarRow: View {
 
 struct ServerDetail: View {
     @EnvironmentObject var m: MountManager
+    @ObservedObject private var ts = TailscaleManager.shared
     let id: UUID
     let onDelete: () -> Void
 
@@ -150,7 +159,8 @@ struct ServerDetail: View {
             form
         }
         .sheet(isPresented: $browsing) {
-            RemoteFolderBrowser(host: c.wrappedValue.host, start: c.wrappedValue.rcloneRemotePath) { chosen in
+            RemoteFolderBrowser(host: c.wrappedValue.host, start: c.wrappedValue.rcloneRemotePath,
+                                useTailnet: c.wrappedValue.useTailnet) { chosen in
                 c.wrappedValue.remotePath = chosen
             }
         }
@@ -270,6 +280,23 @@ struct ServerDetail: View {
                     TextField("Remote folder", text: c.remotePath, prompt: Text("home folder"))
                     Button("Browse…") { browsing = true }
                         .disabled(cfg.validationError != nil)
+                }
+                Toggle("Route through Tailnet", isOn: c.useTailnet)
+                if let peer = ts.peer(forHost: cfg.host) {
+                    LabeledContent("Tailnet peer") {
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(peer.online ? Color.green : Color.orange)
+                                .frame(width: 7, height: 7)
+                            Text("\(peer.ipv4 ?? peer.dnsName) · \(peer.connectionSummary)")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                } else if ts.isRunning, !cfg.host.isEmpty {
+                    LabeledContent("Tailnet peer") {
+                        Text(TailscaleCLI.isTailnetAddress(cfg.host) ? "Tailnet address" : "Not matched on Tailnet")
+                            .foregroundStyle(.secondary)
+                    }
                 }
                 HStack(spacing: 10) {
                     Button(testing ? "Testing…" : "Test Connection") { test() }
@@ -486,16 +513,25 @@ struct ServerDetail: View {
 // MARK: - Add server
 
 struct AddServerSheet: View {
+    enum SourceTab: String, CaseIterable {
+        case tailnet = "Tailnet"
+        case sshConfig = "SSH Config"
+    }
+
     @EnvironmentObject var m: MountManager
+    @ObservedObject private var ts = TailscaleManager.shared
     @Environment(\.dismiss) private var dismiss
+    @State private var tab: SourceTab = TailscaleManager.shared.isRunning ? .tailnet : .sshConfig
     @State private var hosts = System.sshHosts()
     @State private var search = ""
-    @State private var selected: String?
+    @State private var selectedSSH: String?
+    @State private var selectedPeerID: String?
+    @State private var peerUser = NSUserName()
     @State private var custom = ""
     /// Hosts whose SSH key needs a passphrase that isn't unlocked yet.
     @State private var lockedHosts: Set<String> = []
 
-    private var filtered: [SSHHost] {
+    private var filteredSSH: [SSHHost] {
         guard !search.isEmpty else { return hosts }
         return hosts.filter {
             $0.alias.localizedCaseInsensitiveContains(search)
@@ -503,9 +539,38 @@ struct AddServerSheet: View {
         }
     }
 
-    private var chosenHost: String? {
+    private var filteredPeers: [TailscalePeer] {
+        let peers = ts.serverPeers
+        guard !search.isEmpty else { return peers }
+        return peers.filter {
+            $0.displayName.localizedCaseInsensitiveContains(search)
+                || $0.shortName.localizedCaseInsensitiveContains(search)
+                || ($0.ipv4?.localizedCaseInsensitiveContains(search) ?? false)
+                || (ts.sshHost(for: $0)?.alias.localizedCaseInsensitiveContains(search) ?? false)
+        }
+    }
+
+    private var selectedPeer: TailscalePeer? {
+        ts.serverPeers.first { $0.id == selectedPeerID }
+    }
+
+    private var chosenHostAndName: (host: String, name: String)? {
         let typed = custom.trimmingCharacters(in: .whitespaces)
-        return typed.isEmpty ? selected : typed
+        if !typed.isEmpty { return (typed, typed) }
+        switch tab {
+        case .tailnet:
+            guard let peer = selectedPeer else { return nil }
+            if let existing = ts.sshHost(for: peer) {
+                return (existing.alias, existing.alias)
+            }
+            let u = peerUser.trimmingCharacters(in: .whitespaces)
+            let addr = peer.dnsName.isEmpty ? peer.tailnetAddress : peer.dnsName
+            let target = u.isEmpty ? addr : "\(u)@\(addr)"
+            return (target, peer.displayName)
+        case .sshConfig:
+            guard let sel = selectedSSH else { return nil }
+            return (sel, sel)
+        }
     }
 
     var body: some View {
@@ -516,68 +581,71 @@ struct AddServerSheet: View {
                     .foregroundStyle(.tint)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Add a Server").font(.title2.weight(.semibold))
-                    Text("Pick a host from your SSH config. Remote Mounts logs in with your normal SSH keys.")
+                    Text("Pick a device from your Tailnet or ~/.ssh/config. Connections go over your Tailnet with your SSH keys.")
                         .font(.callout).foregroundStyle(.secondary)
                 }
             }
 
             HStack {
+                Picker("", selection: $tab) {
+                    Text("Tailnet (\(ts.serverPeers.count))").tag(SourceTab.tailnet)
+                    Text("SSH Config (\(hosts.count))").tag(SourceTab.sshConfig)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 260)
+                Spacer()
+                Button { ts.refresh(); hosts = System.sshHosts() } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .buttonStyle(.borderless)
+                .help("Refresh Tailnet devices and SSH config")
+            }
+
+            HStack {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                TextField("Search \(hosts.count) hosts", text: $search)
+                TextField(tab == .tailnet ? "Search Tailnet servers" : "Search \(hosts.count) SSH hosts", text: $search)
                     .textFieldStyle(.plain)
             }
             .padding(7)
             .background(RoundedRectangle(cornerRadius: 7).fill(Color.primary.opacity(0.05)))
 
-            List(filtered, selection: $selected) { h in
-                let added = m.configs.contains { $0.host == h.alias }
-                HStack(spacing: 10) {
-                    Image(systemName: "server.rack").foregroundStyle(.secondary).frame(width: 18)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(h.alias)
-                        if let d = h.detail { Text(d).font(.caption).foregroundStyle(.secondary) }
-                    }
-                    Spacer()
-                    if lockedHosts.contains(h.alias) {
-                        Image(systemName: "lock.fill")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .help("Its SSH key has a passphrase; you'll be asked for it once")
-                    }
-                    if added {
-                        Text("Added").font(.caption).foregroundStyle(.secondary)
-                    }
-                }
-                .tag(h.alias)
-                .contentShape(Rectangle())
-                .simultaneousGesture(TapGesture(count: 2).onEnded {
-                    selected = h.alias
-                    custom = ""
-                    add(mount: true)
-                })
+            if tab == .tailnet {
+                tailnetPeerList
+            } else {
+                sshHostList
             }
-            .listStyle(.bordered(alternatesRowBackgrounds: true))
-            .onChange(of: selected) { if selected != nil { custom = "" } }
+
+            if tab == .tailnet, let peer = selectedPeer, ts.sshHost(for: peer) == nil {
+                HStack {
+                    Text("SSH username for \(peer.displayName)")
+                    TextField("username", text: $peerUser)
+                        .frame(maxWidth: 160)
+                }
+            }
 
             HStack {
                 Text("Or connect to")
                 TextField("user@hostname", text: $custom)
-                    .onChange(of: custom) { if !custom.isEmpty { selected = nil } }
+                    .onChange(of: custom) {
+                        if !custom.isEmpty { selectedSSH = nil; selectedPeerID = nil }
+                    }
             }
 
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("Add") { add(mount: false) }.disabled(chosenHost == nil)
+                Button("Add") { add(mount: false) }.disabled(chosenHostAndName == nil)
                 Button("Add & Mount") { add(mount: true) }
                     .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.defaultAction)
-                    .disabled(chosenHost == nil)
+                    .disabled(chosenHostAndName == nil)
             }
         }
         .padding(20)
-        .frame(width: 540, height: 560)
+        .frame(width: 560, height: 590)
         .task {
+            ts.refresh()
             let aliases = hosts.map(\.alias)
             lockedHosts = await Task.detached {
                 SSHKeys.loadFromKeychain()
@@ -587,14 +655,129 @@ struct AddServerSheet: View {
         }
     }
 
+    @ViewBuilder
+    private var tailnetPeerList: some View {
+        if !ts.isRunning {
+            ContentUnavailableView {
+                Label("Tailscale Isn't Connected", systemImage: "network.slash")
+            } description: {
+                Text(ts.lastError ?? "Connect to your Tailnet in Tailscale to see your servers here.")
+            } actions: {
+                if ts.installed {
+                    Button("Open Tailscale") { ts.openTailscaleApp() }
+                }
+                Button("Switch to SSH Config") { tab = .sshConfig }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            List(filteredPeers, selection: $selectedPeerID) { peer in
+                let matched = ts.sshHost(for: peer)
+                let added = m.configs.contains {
+                    $0.host == matched?.alias || ts.peer(forHost: $0.host)?.id == peer.id
+                }
+                HStack(spacing: 10) {
+                    ZStack(alignment: .bottomTrailing) {
+                        Image(systemName: "server.rack")
+                            .foregroundStyle(peer.online ? .primary : .secondary)
+                            .frame(width: 20)
+                        Circle()
+                            .fill(peer.online ? Color.green : Color.secondary.opacity(0.45))
+                            .frame(width: 6, height: 6)
+                            .offset(x: 2, y: 2)
+                    }
+                    VStack(alignment: .leading, spacing: 1) {
+                        HStack(spacing: 6) {
+                            Text(matched?.alias ?? peer.displayName)
+                            if let matched, matched.alias.caseInsensitiveCompare(peer.displayName) != .orderedSame {
+                                Text("(\(peer.displayName))").font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                        Text([peer.ipv4, peer.connectionSummary, matched.map { "SSH: \($0.alias)" }]
+                            .compactMap { $0 }.joined(separator: " · "))
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if let matched, lockedHosts.contains(matched.alias) {
+                        Image(systemName: "lock.fill")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .help("Its SSH key has a passphrase; you'll be asked for it once")
+                    }
+                    if added {
+                        Text("Added").font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                .tag(peer.id)
+                .contentShape(Rectangle())
+                .simultaneousGesture(TapGesture(count: 2).onEnded {
+                    selectedPeerID = peer.id
+                    custom = ""
+                    add(mount: true)
+                })
+            }
+            .listStyle(.bordered(alternatesRowBackgrounds: true))
+            .onChange(of: selectedPeerID) {
+                if let p = selectedPeer {
+                    custom = ""
+                    peerUser = ts.savedUser(for: p) ?? NSUserName()
+                }
+            }
+        }
+    }
+
+    private var sshHostList: some View {
+        List(filteredSSH, selection: $selectedSSH) { h in
+            let added = m.configs.contains { $0.host == h.alias }
+            let peer = ts.peer(forHost: h.alias)
+            let onTailnet = peer != nil || (h.hostName.map(TailscaleCLI.isTailnetAddress) ?? false)
+            HStack(spacing: 10) {
+                Image(systemName: "server.rack").foregroundStyle(.secondary).frame(width: 18)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(h.alias)
+                    if let d = h.detail { Text(d).font(.caption).foregroundStyle(.secondary) }
+                }
+                Spacer()
+                if onTailnet {
+                    Text(peer?.connectionSummary ?? "Tailnet")
+                        .font(.caption2)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill((peer?.online ?? true) ? Color.green.opacity(0.15) : Color.secondary.opacity(0.12)))
+                        .foregroundStyle((peer?.online ?? true) ? Color.green : .secondary)
+                }
+                if lockedHosts.contains(h.alias) {
+                    Image(systemName: "lock.fill")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .help("Its SSH key has a passphrase; you'll be asked for it once")
+                }
+                if added {
+                    Text("Added").font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            .tag(h.alias)
+            .contentShape(Rectangle())
+            .simultaneousGesture(TapGesture(count: 2).onEnded {
+                selectedSSH = h.alias
+                custom = ""
+                add(mount: true)
+            })
+        }
+        .listStyle(.bordered(alternatesRowBackgrounds: true))
+        .onChange(of: selectedSSH) { if selectedSSH != nil { custom = "" } }
+    }
+
     private func add(mount: Bool) {
-        guard let host = chosenHost else { return }
-        let id = m.addServer(host: host)
+        guard let chosen = chosenHostAndName else { return }
+        if tab == .tailnet, let peer = selectedPeer, ts.sshHost(for: peer) == nil {
+            ts.saveUser(peerUser, for: peer)
+        }
+        let id = m.addServer(host: chosen.host, name: chosen.name)
         if mount {
             m.mount(id)
         } else {
             // Ask for a locked key's passphrase now, while the user is setting things up
-            Task { await m.ensureUnlocked(host: host) }
+            Task { await m.ensureUnlocked(host: chosen.host) }
         }
         dismiss()
     }

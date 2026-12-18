@@ -5,6 +5,7 @@ struct RemoteFolderBrowser: View {
     let host: String
     /// Folder to open first, in rclone form ("" = home).
     let start: String
+    var useTailnet: Bool = true
     let onChoose: (String) -> Void
 
     @Environment(\.dismiss) private var dismiss
@@ -107,7 +108,10 @@ struct RemoteFolderBrowser: View {
                 error = "Your SSH key is locked. Unlock it to browse the server."
                 return
             }
-            let (result, err) = await Task.detached { System.listRemoteFolders(host: host, path: path) }.value
+            let useTailnet = useTailnet
+            let (result, err) = await Task.detached {
+                System.listRemoteFolders(host: host, path: path, useTailnet: useTailnet)
+            }.value
             loading = false
             if let result { listing = result } else { error = err }
         }

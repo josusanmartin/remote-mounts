@@ -15,6 +15,8 @@ struct MountConfig: Codable, Identifiable, Equatable {
     var extraFlags = ""
     /// Watch the server for changes, so files made there show up right away.
     var liveUpdates = true
+    /// Prefer routing SSH/SFTP over the server's Tailnet address when available.
+    var useTailnet = true
 
     init() {}
 
@@ -33,6 +35,7 @@ struct MountConfig: Codable, Identifiable, Equatable {
         dirCacheMinutes = try c.decodeIfPresent(Int.self, forKey: .dirCacheMinutes) ?? d.dirCacheMinutes
         extraFlags = try c.decodeIfPresent(String.self, forKey: .extraFlags) ?? d.extraFlags
         liveUpdates = try c.decodeIfPresent(Bool.self, forKey: .liveUpdates) ?? d.liveUpdates
+        useTailnet = try c.decodeIfPresent(Bool.self, forKey: .useTailnet) ?? d.useTailnet
     }
 
     /// The folder the mount shows, as the server's shell would write it.

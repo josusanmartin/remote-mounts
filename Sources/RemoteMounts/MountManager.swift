@@ -388,7 +388,7 @@ final class MountManager: ObservableObject {
     }
 
     func rcloneArgs(_ c: MountConfig) -> [String] {
-        let ssh = "ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \(c.host)"
+        let ssh = System.sftpSSHCommand(host: c.host, useTailnet: c.useTailnet)
         var a = [
             "nfsmount", ":sftp:\(c.rcloneRemotePath)", c.expandedMountPoint,
             "--sftp-ssh", ssh,
@@ -690,8 +690,11 @@ final class MountManager: ObservableObject {
               let input = FileHandle(forReadingAtPath: script) else { return }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
-        p.arguments = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=15",
-                       "-o", "ServerAliveCountMax=3", c.host, "python3 - \(System.shellQuote(c.remoteRoot)) 20000"]
+        var watchArgs = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=15",
+                         "-o", "ServerAliveCountMax=3"]
+        watchArgs += TailscaleManager.shared.sshRoutingOptions(forHost: c.host, useTailnet: c.useTailnet)
+        watchArgs += [c.host, "python3 - \(System.shellQuote(c.remoteRoot)) 20000"]
+        p.arguments = watchArgs
         p.standardInput = input
         let log = FileHandle(forWritingAtPath: logPath(id))
         log?.seekToEndOfFile()
@@ -859,7 +862,25 @@ final class MountManager: ObservableObject {
 
     func openTerminal(_ id: UUID) {
         guard let c = config(id), c.validationError == nil else { return }
-        System.openTerminal(host: c.host, remotePath: c.rcloneRemotePath)
+        System.openTerminal(host: c.host, remotePath: c.rcloneRemotePath, useTailnet: c.useTailnet)
+    }
+
+    /// Invalidates cached folder contents for any running mount targeting `host` so Finder shows
+    /// freshly uploaded files right away.
+    func forgetCachedFolders(forHost host: String) {
+        let targetPeer = TailscaleManager.shared.peer(forHost: host)?.id
+        let matching = configs.filter { c in
+            guard status(c.id).isUp else { return false }
+            if c.host.caseInsensitiveCompare(host) == .orderedSame { return true }
+            if let targetPeer, TailscaleManager.shared.peer(forHost: c.host)?.id == targetPeer { return true }
+            return false
+        }
+        for c in matching {
+            let sock = socketPath(c.id)
+            DispatchQueue.global(qos: .utility).async {
+                _ = RCClient.call(socketPath: sock, "vfs/forget")
+            }
+        }
     }
 
     func copyPath(_ id: UUID) {
@@ -871,11 +892,12 @@ final class MountManager: ObservableObject {
     func testConnection(_ c: MountConfig) async -> (ok: Bool, message: String) {
         let host = c.host
         let path = c.rcloneRemotePath
+        let useTailnet = c.useTailnet
         guard await ensureUnlocked(host: host) else { return (false, "Your SSH key is locked") }
         return await Task.detached {
             let check = path.isEmpty ? "echo __ok" : "test -d \(System.shellQuote(path)) && echo __ok || echo __nofolder"
             let cmd = "\(check); command -v sftp-server >/dev/null 2>&1 || ls /usr/lib/openssh/sftp-server /usr/libexec/sftp-server /usr/lib/ssh/sftp-server >/dev/null 2>&1 || echo __nosftp"
-            let (code, out) = System.run("/usr/bin/ssh", System.quickSSHArgs(host, cmd), timeout: 25)
+            let (code, out) = System.run("/usr/bin/ssh", System.quickSSHArgs(host, cmd, useTailnet: useTailnet), timeout: 25)
             if out.contains("__nofolder") { return (false, "Connected, but the remote folder doesn't exist") }
             if out.contains("__ok") {
                 return (true, out.contains("__nosftp") ? "Connected (couldn't confirm SFTP is enabled)" : "Connected")

@@ -94,6 +94,7 @@ private struct GeneralSettings: View {
 }
 
 private struct AboutSettings: View {
+    @ObservedObject private var ts = TailscaleManager.shared
     @State private var rcloneVersion: String?
 
     private var appVersion: String {
@@ -109,15 +110,21 @@ private struct AboutSettings: View {
                 Text("Remote Mounts").font(.title2.weight(.semibold))
                 Text("Version \(appVersion)").foregroundStyle(.secondary)
             }
-            Text("Mounts SSH servers as folders on your Mac using rclone over SFTP.")
+            Text("Mounts Tailnet & SSH servers as folders on your Mac, and sends files over Tailnet.")
                 .multilineTextAlignment(.center)
                 .foregroundStyle(.secondary)
-            Group {
+            VStack(spacing: 4) {
                 if System.rclonePath == nil {
                     Label("rclone isn't installed — run “brew install rclone”", systemImage: "exclamationmark.triangle.fill")
                         .foregroundStyle(.orange)
                 } else {
                     Text("rclone \(rcloneVersion ?? "…")").foregroundStyle(.secondary)
+                }
+                if ts.isRunning {
+                    Text("Tailnet: \(ts.magicDNSSuffix ?? "connected") · \(ts.onlinePeerCount) online")
+                        .foregroundStyle(.secondary)
+                } else if ts.installed {
+                    Text("Tailscale is not connected").foregroundStyle(.orange)
                 }
             }
             .font(.callout)

@@ -301,51 +301,206 @@ final class CopyJob: @unchecked Sendable {
     }
 }
 
-// MARK: - Window
+// MARK: - Transfers Window (Tailnet uploads + server downloads)
 
 struct DownloadsView: View {
     @ObservedObject var dm = DownloadManager.shared
+    @ObservedObject var sm = SendManager.shared
+
+    private var hasAny: Bool { !sm.uploads.isEmpty || !dm.items.isEmpty }
+    private var hasFinished: Bool {
+        sm.uploads.contains(where: { !$0.isActive }) || dm.items.contains(where: { !$0.isActive })
+    }
 
     var body: some View {
         VStack(spacing: 0) {
-            if dm.items.isEmpty {
+            if !hasAny {
                 VStack(spacing: 8) {
-                    Image(systemName: "arrow.down.circle")
+                    Image(systemName: "arrow.up.arrow.down.circle")
                         .font(.system(size: 28)).foregroundStyle(.secondary)
-                    Text("No downloads").font(.headline)
-                    Text("⌘-click a server path in iTerm2 and choose Download.")
+                    Text("No transfers").font(.headline)
+                    Text("Drop files on the Remote Mounts menu bar icon to send over Tailnet, or ⌘-click a path in iTerm2 to download.")
                         .font(.caption).foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
                 }
                 .frame(maxWidth: .infinity)
                 .padding(28)
             } else {
                 ScrollView {
                     VStack(spacing: 0) {
-                        ForEach(dm.items) { d in
-                            DownloadRow(d: d)
-                            if d !== dm.items.last { Divider().padding(.leading, 56) }
+                        if !sm.uploads.isEmpty {
+                            sectionHeader("Sent via Tailnet")
+                            ForEach(sm.uploads) { job in
+                                UploadRow(job: job)
+                                if job !== sm.uploads.last || !dm.items.isEmpty {
+                                    Divider().padding(.leading, 56)
+                                }
+                            }
+                        }
+                        if !dm.items.isEmpty {
+                            sectionHeader("Downloads")
+                            ForEach(dm.items) { d in
+                                DownloadRow(d: d)
+                                if d !== dm.items.last { Divider().padding(.leading, 56) }
+                            }
                         }
                     }
                 }
-                .frame(maxHeight: 360)
+                .frame(maxHeight: 400)
                 .fixedSize(horizontal: false, vertical: true)
             }
             Divider()
             HStack {
                 Text(summary).font(.caption).foregroundStyle(.secondary)
                 Spacer()
-                Button("Clear") { dm.clearFinished() }
-                    .disabled(dm.items.allSatisfy(\.isActive))
+                Button("Send Files…") { sm.chooseFilesAndSend() }
+                    .buttonStyle(.borderless)
+                    .font(.caption)
+                Button("Clear") {
+                    sm.clearFinished()
+                    dm.clearFinished()
+                }
+                .disabled(!hasFinished)
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
         }
-        .frame(width: 420)
+        .frame(width: 440)
+    }
+
+    private func sectionHeader(_ title: String) -> some View {
+        HStack {
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+            Spacer()
+        }
+        .padding(.horizontal, 14)
+        .padding(.top, 8)
+        .padding(.bottom, 4)
+        .background(Color.primary.opacity(0.03))
     }
 
     private var summary: String {
-        let n = dm.active.count
-        return n == 0 ? "Saved to your Downloads folder" : "Downloading \(n) item\(n == 1 ? "" : "s")…"
+        let up = sm.activeUploads.count
+        let down = dm.active.count
+        var parts: [String] = []
+        if up > 0 { parts.append("Sending \(up) batch\(up == 1 ? "" : "es")") }
+        if down > 0 { parts.append("Downloading \(down) item\(down == 1 ? "" : "s")") }
+        return parts.isEmpty ? "All transfers finished" : parts.joined(separator: " · ") + "…"
+    }
+}
+
+struct UploadRow: View {
+    @ObservedObject var job: UploadJob
+    @State private var copiedFeedback = false
+
+    var body: some View {
+        HStack(spacing: 12) {
+            ZStack(alignment: .bottomTrailing) {
+                Image(nsImage: icon)
+                    .resizable()
+                    .frame(width: 32, height: 32)
+                Image(systemName: "arrow.up.circle.fill")
+                    .font(.system(size: 13))
+                    .foregroundStyle(.white, .blue)
+                    .offset(x: 2, y: 2)
+            }
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(job.displayTitle)
+                        .font(.system(size: 13, weight: .medium))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                Text("→ \(job.destinationSummary)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                if job.isActive {
+                    if let f = job.fraction {
+                        ProgressView(value: f).controlSize(.small)
+                    } else {
+                        ProgressView().progressViewStyle(.linear).controlSize(.small)
+                    }
+                }
+                Text(detail)
+                    .font(.caption)
+                    .foregroundStyle(isError ? AnyShapeStyle(.red) : AnyShapeStyle(.secondary))
+                    .lineLimit(2)
+                    .monospacedDigit()
+            }
+            Spacer(minLength: 4)
+            actionButtons
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .contentShape(Rectangle())
+    }
+
+    private var icon: NSImage {
+        if let first = job.files.first {
+            return NSWorkspace.shared.icon(forFile: first.path)
+        }
+        return NSWorkspace.shared.icon(for: .data)
+    }
+
+    @ViewBuilder
+    private var actionButtons: some View {
+        switch job.state {
+        case .starting, .preparing, .sending:
+            HoverIconButton(systemImage: "xmark", help: "Stop sending") { job.cancel() }
+        case .done:
+            HStack(spacing: 4) {
+                if let remote = job.copyableRemotePath {
+                    HoverIconButton(systemImage: copiedFeedback ? "checkmark" : "doc.on.doc",
+                                    help: "Copy remote path (\(remote))") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(remote, forType: .string)
+                        copiedFeedback = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copiedFeedback = false }
+                    }
+                }
+                if let id = job.mountConfigID, MountManager.shared.status(id).isUp {
+                    HoverIconButton(systemImage: "folder", help: "Open mount in Finder") {
+                        MountManager.shared.openInFinder(id)
+                    }
+                }
+            }
+        case .failed, .cancelled:
+            HoverIconButton(systemImage: "arrow.clockwise", help: "Try again") {
+                SendManager.shared.retry(job)
+            }
+        }
+    }
+
+    private var isError: Bool {
+        if case .failed = job.state { return true }
+        return false
+    }
+
+    private var detail: String {
+        switch job.state {
+        case .starting:
+            return "Starting…"
+        case .preparing(let msg):
+            return msg
+        case .sending:
+            if job.total == 0 {
+                return job.sent == 0 ? "Sending…" : "\(Format.bytes(job.sent)) sent"
+            }
+            var parts = ["\(Format.bytes(job.sent)) of \(Format.bytes(job.total))"]
+            if job.speed > 0 { parts.append(Format.speed(job.speed)) }
+            if let s = job.secondsLeft { parts.append(DownloadRow.timeLeft(s)) }
+            return parts.joined(separator: " · ")
+        case .done:
+            return job.total > 0 ? "\(Format.bytes(job.total)) · Sent" : "Sent"
+        case .failed(let msg):
+            return msg
+        case .cancelled:
+            return "Stopped"
+        }
     }
 }
 

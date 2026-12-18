@@ -162,10 +162,22 @@ enum System {
 
     /// ssh options for the app's own quick commands (test, folder browser). They share one
     /// multiplexed connection so browsing doesn't pay a fresh login for every folder.
-    static func quickSSHArgs(_ host: String, _ command: String) -> [String] {
-        ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
-         "-o", "ControlMaster=auto", "-o", "ControlPath=\(MountManager.cacheRoot)/cm-%C",
-         "-o", "ControlPersist=120", host, command]
+    static func quickSSHArgs(_ host: String, _ command: String, useTailnet: Bool = true) -> [String] {
+        var args = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+                    "-o", "ControlMaster=auto", "-o", "ControlPath=\(MountManager.cacheRoot)/cm-%C",
+                    "-o", "ControlPersist=120"]
+        args += TailscaleManager.routing.sshRoutingOptions(forHost: host, useTailnet: useTailnet)
+        args += [host, command]
+        return args
+    }
+
+    /// Builds the `--sftp-ssh` command string for rclone, routing through Tailnet when enabled.
+    static func sftpSSHCommand(host: String, useTailnet: Bool = true) -> String {
+        var parts = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15",
+                     "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"]
+        parts += TailscaleManager.routing.sshRoutingOptions(forHost: host, useTailnet: useTailnet)
+        parts.append(host)
+        return parts.joined(separator: " ")
     }
 
     struct RemoteListing {
@@ -175,10 +187,10 @@ enum System {
     }
 
     /// Lists the folders in `path` on `host` (nil = home). Returns the listing or a friendly error.
-    static func listRemoteFolders(host: String, path: String?) -> (RemoteListing?, String?) {
+    static func listRemoteFolders(host: String, path: String?, useTailnet: Bool = true) -> (RemoteListing?, String?) {
         let cdTarget = path.map { "cd -- \(shellQuote($0)) 2>/dev/null || exit 3; " } ?? ""
         let cmd = "cd || exit 3; h=\"$PWD\"; \(cdTarget)echo __RM__; printf '%s\\n%s\\n' \"$h\" \"$PWD\"; ls -1Ap 2>/dev/null | sed -n 's|/$||p'"
-        let (code, out) = run("/usr/bin/ssh", quickSSHArgs(host, cmd), timeout: 25)
+        let (code, out) = run("/usr/bin/ssh", quickSSHArgs(host, cmd, useTailnet: useTailnet), timeout: 25)
         if code == 3 { return (nil, "That folder doesn't exist on the server") }
         guard code == 0, let marker = out.range(of: "__RM__\n") else {
             return (nil, friendlyError(out, host: host) ?? "ssh exited with \(code)")
@@ -191,10 +203,13 @@ enum System {
     }
 
     /// Opens Terminal with an ssh session in the mount's remote folder.
-    static func openTerminal(host: String, remotePath: String) {
+    static func openTerminal(host: String, remotePath: String, useTailnet: Bool = true) {
         let cd = remotePath.isEmpty ? "" : "cd -- \(shellQuote(remotePath)) 2>/dev/null; "
         let remoteCmd = "\(cd)exec \"$SHELL\" -l"
-        let script = "#!/bin/zsh\nclear\nexec ssh -t \(shellQuote(host)) \(shellQuote(remoteCmd))\n"
+        let routing = TailscaleManager.routing.sshRoutingOptions(forHost: host, useTailnet: useTailnet)
+            .map(shellQuote).joined(separator: " ")
+        let routingPart = routing.isEmpty ? "" : routing + " "
+        let script = "#!/bin/zsh\nclear\nexec ssh -t \(routingPart)\(shellQuote(host)) \(shellQuote(remoteCmd))\n"
         let safeHost = host.map { $0.isLetter || $0.isNumber || $0 == "-" ? String($0) : "_" }.joined()
         let url = URL(fileURLWithPath: MountManager.cacheRoot + "/ssh-\(safeHost).command")
         do {
@@ -221,7 +236,7 @@ enum System {
         if s.contains("connection refused") { return "The server refused the connection — is SSH running?" }
         if s.contains("timed out") || s.contains("no route to host") || s.contains("network is unreachable")
             || s.contains("host is down") {
-            return "Can't reach the server — check your network or VPN"
+            return "Can't reach the server — check that Tailscale is connected and the device is online"
         }
         if s.contains("resource busy") {
             return "The mount folder is still busy from the last mount — retrying shortly"
