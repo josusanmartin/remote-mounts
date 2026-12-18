@@ -65,6 +65,8 @@ final class SendManager: ObservableObject {
 
     var activeUploads: [UploadJob] { uploads.filter(\.isActive) }
 
+    static let defaultServerFolder = "~/taildrop-inbox"
+
     private static let lastDestKey = "sendLastDestinationID"
     private static let recentFoldersKey = "sendRecentFoldersByTarget"
 
@@ -121,7 +123,7 @@ final class SendManager: ObservableObject {
                 name: c.displayName,
                 sshHost: c.host,
                 useTailnet: c.useTailnet,
-                defaultRemotePath: c.remotePath.isEmpty ? "~" : c.remotePath,
+                defaultRemotePath: c.remotePath.isEmpty ? Self.defaultServerFolder : c.remotePath,
                 peer: peer,
                 mountConfigID: c.id,
                 isMounted: m.status(c.id).isUp,
@@ -140,7 +142,7 @@ final class SendManager: ObservableObject {
                 name: matchedSSH?.alias ?? peer.displayName,
                 sshHost: host,
                 useTailnet: true,
-                defaultRemotePath: "~",
+                defaultRemotePath: Self.defaultServerFolder,
                 peer: peer,
                 mountConfigID: nil,
                 isMounted: false,
@@ -354,6 +356,32 @@ final class UploadJob: ObservableObject, Identifiable {
             return base + "/" + name
         }
         return base
+    }
+
+    /// Local Finder URL inside the server's mount (if currently mounted and the destination falls under it).
+    var mountedLocalURL: URL? {
+        guard transport == .serverFolder,
+              let id = mountConfigID,
+              let cfg = MountManager.shared.config(id),
+              MountManager.shared.status(id).isUp else { return nil }
+        let mountRoot = cfg.rcloneRemotePath // "" for ~, or relative/absolute
+        let targetRel: String
+        if mountRoot.isEmpty {
+            if remotePath.hasPrefix("/") { return nil }
+            targetRel = remotePath
+        } else if remotePath == mountRoot {
+            targetRel = ""
+        } else if remotePath.hasPrefix(mountRoot + "/") {
+            targetRel = String(remotePath.dropFirst(mountRoot.count + 1))
+        } else {
+            return nil
+        }
+        var url = URL(fileURLWithPath: cfg.expandedMountPoint)
+        if !targetRel.isEmpty { url.appendPathComponent(targetRel) }
+        if files.count == 1 {
+            url.appendPathComponent(files[0].lastPathComponent)
+        }
+        return url
     }
 
     var fraction: Double? {
@@ -676,11 +704,11 @@ final class UploadJob: ObservableObject, Identifiable {
               moved=$((moved + 1))
               ;;
             *)
-              mkdir -p -- "$HOME/Downloads"
-              if [ -e "$HOME/Downloads/$base" ]; then
-                mv -f -- "$f" "$HOME/Downloads/${base}.taildrop"
+              mkdir -p -- "$HOME/taildrop-inbox"
+              if [ -e "$HOME/taildrop-inbox/$base" ]; then
+                mv -f -- "$f" "$HOME/taildrop-inbox/${base}.taildrop"
               else
-                mv -f -- "$f" "$HOME/Downloads/$base"
+                mv -f -- "$f" "$HOME/taildrop-inbox/$base"
               fi
               ;;
           esac
@@ -915,9 +943,13 @@ final class UploadJob: ObservableObject, Identifiable {
         guard MountManager.shared.notificationsEnabled else { return }
         let content = UNMutableNotificationContent()
         content.title = "Sent to \(destinationName)"
-        content.body = files.count == 1
-            ? "\(files[0].lastPathComponent) → \(destinationSummary)"
-            : "\(files.count) items → \(destinationSummary)"
+        if let landed = copyableRemotePath {
+            content.body = "Saved to \(destinationName):\(landed)"
+        } else {
+            content.body = files.count == 1
+                ? "\(files[0].lastPathComponent) → \(destinationSummary)"
+                : "\(files.count) items → \(destinationSummary)"
+        }
         let req = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
         UNUserNotificationCenter.current().add(req)
     }
@@ -1115,7 +1147,7 @@ struct SendFilesView: View {
 
     @State private var search = ""
     @State private var selectedID: String?
-    @State private var remotePath = "~"
+    @State private var remotePath = SendManager.defaultServerFolder
     @State private var customUser = NSUserName()
     @State private var browsing = false
     @State private var dropHighlight = false
@@ -1367,7 +1399,7 @@ struct SendFilesView: View {
 
                     HStack(spacing: 8) {
                         Text("Destination").font(.callout).foregroundStyle(.secondary).frame(width: 82, alignment: .leading)
-                        TextField("~", text: $remotePath)
+                        TextField(SendManager.defaultServerFolder, text: $remotePath)
                             .textFieldStyle(.roundedBorder)
                         Button("Browse…") { browsing = true }
                             .disabled(effectiveSSHHost(for: dest) == nil)
@@ -1456,7 +1488,8 @@ struct SendFilesView: View {
 
     private func folderChips(for dest: SendDestination) -> [String] {
         var list: [String] = []
-        let candidates = sm.recentFolders(for: dest.folderHistoryKey) + [dest.defaultRemotePath, "~", "~/Downloads", "/tmp"]
+        let candidates = sm.recentFolders(for: dest.folderHistoryKey)
+            + [SendManager.defaultServerFolder, dest.defaultRemotePath, "~", "~/Downloads", "/tmp"]
         for c in candidates {
             let norm = sm.normalizeDisplayPath(c)
             if !list.contains(norm) { list.append(norm) }

@@ -413,11 +413,12 @@ struct UploadRow: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
-                Text("→ \(job.destinationSummary)")
+                Text(locationLine)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
+                    .help(locationLine)
                 if job.isActive {
                     if let f = job.fraction {
                         ProgressView(value: f).controlSize(.small)
@@ -437,6 +438,24 @@ struct UploadRow: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
         .contentShape(Rectangle())
+        .onTapGesture(count: 2) {
+            if case .done = job.state { revealInFinder() }
+        }
+    }
+
+    private var locationLine: String {
+        if case .done = job.state, let path = job.copyableRemotePath {
+            return "\(job.destinationName):\(path)"
+        }
+        return "→ \(job.destinationSummary)"
+    }
+
+    private func revealInFinder() {
+        if let local = job.mountedLocalURL {
+            NSWorkspace.shared.activateFileViewerSelecting([local])
+        } else if let id = job.mountConfigID, MountManager.shared.status(id).isUp {
+            MountManager.shared.openInFinder(id)
+        }
     }
 
     private var icon: NSImage {
@@ -462,7 +481,11 @@ struct UploadRow: View {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copiedFeedback = false }
                     }
                 }
-                if let id = job.mountConfigID, MountManager.shared.status(id).isUp {
+                if let local = job.mountedLocalURL {
+                    HoverIconButton(systemImage: "magnifyingglass", help: "Show in Finder (\(local.path))") {
+                        NSWorkspace.shared.activateFileViewerSelecting([local])
+                    }
+                } else if let id = job.mountConfigID, MountManager.shared.status(id).isUp {
                     HoverIconButton(systemImage: "folder", help: "Open mount in Finder") {
                         MountManager.shared.openInFinder(id)
                     }
