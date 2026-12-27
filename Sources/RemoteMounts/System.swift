@@ -55,12 +55,16 @@ enum System {
         do { try p.run() } catch { return (-1, error.localizedDescription) }
         let deadline = Date().addingTimeInterval(timeout)
         while p.isRunning && Date() < deadline { usleep(50_000) }
-        var code = p.terminationStatus
+        let code: Int32
         if p.isRunning {
             p.terminate()
             usleep(300_000)
             if p.isRunning { kill(p.processIdentifier, SIGKILL) }
+            p.waitUntilExit()
             code = -2
+        } else {
+            p.waitUntilExit()
+            code = p.terminationStatus
         }
         let text = (try? String(contentsOf: outURL, encoding: .utf8)) ?? ""
         return (code, code == -2 ? text + "\ntimed out" : text)
