@@ -940,7 +940,8 @@ final class UploadJob: ObservableObject, Identifiable {
     }
 
     private func notifyDone() {
-        guard MountManager.shared.notificationsEnabled else { return }
+        let enabled = UserDefaults.standard.object(forKey: "transferNotifications") as? Bool ?? true
+        guard enabled else { return }
         let content = UNMutableNotificationContent()
         content.title = "Sent to \(destinationName)"
         if let landed = copyableRemotePath {

@@ -72,7 +72,7 @@ final class MountManager: ObservableObject {
     private var networkWasDown = false
 
     var notificationsEnabled: Bool {
-        UserDefaults.standard.object(forKey: "notifications") as? Bool ?? true
+        UserDefaults.standard.object(forKey: "connectionNotifications") as? Bool ?? false
     }
 
     private init() {
@@ -80,7 +80,7 @@ final class MountManager: ObservableObject {
             try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
         }
         load()
-        for c in configs where c.autoMount { mount(c.id) }
+        for c in configs where c.autoMount { mount(c.id, userInitiated: false) }
         // .common so they keep running while a modal alert (e.g. the quit prompt) is up
         for (interval, action) in [(1.0, { [weak self] in self?.poll() }),
                                    (2.0, { [weak self] in self?.refreshStats() })] as [(Double, () -> Void)] {
@@ -267,13 +267,14 @@ final class MountManager: ObservableObject {
 
     // MARK: - Locked SSH keys
 
-    /// Makes sure `host` can log in without a prompt, asking for its key's passphrase if needed.
-    /// With `ask: false`, a key whose prompt the user cancelled stays locked without asking again.
+    /// Makes sure `host` can log in without a prompt, asking for its key's passphrase only when
+    /// `ask` is true (explicit user action). Startup auto-mounts and background retries pass
+    /// `ask: false` so they stay silent instead of popping up a window over other apps.
     /// Returns false if the key is still locked.
     func ensureUnlocked(host: String, ask: Bool = true) async -> Bool {
         let locked = await Task.detached { SSHKeys.lockedKeys(host: host) }.value
-        guard let key = locked.first else { return true }
-        if !ask && declinedKeys.contains(key) { return false }
+        guard !locked.isEmpty else { return true }
+        guard ask else { return false }
         return await withCheckedContinuation { cont in
             requestUnlock(host: host, keys: locked) { cont.resume(returning: $0) }
         }

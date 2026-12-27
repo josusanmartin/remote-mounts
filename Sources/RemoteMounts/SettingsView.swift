@@ -16,7 +16,7 @@ struct SettingsView: View {
 
 private struct GeneralSettings: View {
     @EnvironmentObject var m: MountManager
-    @AppStorage("notifications") private var notifications = true
+    @AppStorage("connectionNotifications") private var notifications = false
     @AppStorage("showInDock") private var showInDock = true
     @AppStorage("clickAction") private var clickAction = "ask"
     @State private var notificationsDenied = false
@@ -41,6 +41,8 @@ private struct GeneralSettings: View {
             }
             Section {
                 Toggle("Notify me when a server disconnects or fails", isOn: $notifications)
+                Text("When off, connection issues stay silent in the menu bar while Remote Mounts retries in the background.")
+                    .font(.caption).foregroundStyle(.secondary)
                 if notificationsDenied && notifications {
                     HStack {
                         Text("Notifications are turned off for Remote Mounts in System Settings.")
