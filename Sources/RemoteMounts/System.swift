@@ -177,8 +177,8 @@ enum System {
 
     /// Builds the `--sftp-ssh` command string for rclone, routing through Tailnet when enabled.
     static func sftpSSHCommand(host: String, useTailnet: Bool = true) -> String {
-        var parts = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15",
-                     "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"]
+        var parts = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
+                     "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2"]
         parts += TailscaleManager.routing.sshRoutingOptions(forHost: host, useTailnet: useTailnet)
         parts.append(host)
         return parts.joined(separator: " ")

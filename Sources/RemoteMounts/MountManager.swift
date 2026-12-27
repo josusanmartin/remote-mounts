@@ -398,6 +398,8 @@ final class MountManager: ObservableObject {
             "--sftp-md5sum-command", "none", "--sftp-sha1sum-command", "none",
             // Stay well below sshd's default MaxStartups (10) and keep connections open
             "--sftp-connections", "16", "--sftp-idle-timeout", "0", "--sftp-chunk-size", "255k",
+            // Fail fast on dead connections instead of blocking NFS RPCs for rclone's default 5 min
+            "--timeout", "15s", "--contimeout", "8s", "--low-level-retries", "2",
             "--volname", c.displayName,
             "--vfs-cache-mode", "full", "--vfs-cache-max-age", "24h",
             "--vfs-cache-max-size", "\(c.cacheSizeGB)G", "--vfs-fast-fingerprint",
@@ -406,6 +408,10 @@ final class MountManager: ObservableObject {
             // The Mac's NFS client caches attributes for up to 60 s and remembers missing names;
             // asking local rclone again is cheap, and lets server changes show up within seconds
             "-o", "acregmin=1", "-o", "acregmax=3", "-o", "acdirmin=1", "-o", "acdirmax=3", "-o", "nonegnamecache",
+            // Soft + interruptible NFS mount with short timeout (< macOS's 5 s initialdowndelay) so
+            // background hiccups/sleep-wake return quietly instead of freezing Finder and popping up
+            // macOS's "Server connections interrupted" dialog.
+            "-o", "soft", "-o", "intr", "-o", "timeo=10", "-o", "retrans=3", "-o", "mutejukebox",
             // rclone's NFS server has no lock manager. Without this, file locks go to the Mac's own
             // rpc.lockd, which was starting up when a mount froze and couldn't be unmounted again
             "-o", "locallocks",
