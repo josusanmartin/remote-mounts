@@ -400,6 +400,9 @@ final class MountManager: ObservableObject {
             "--sftp-connections", "16", "--sftp-idle-timeout", "0", "--sftp-chunk-size", "255k",
             // Fail fast on dead connections instead of blocking NFS RPCs for rclone's default 5 min
             "--timeout", "15s", "--contimeout", "8s", "--low-level-retries", "2",
+            // Remote Unix domain sockets can't be opened over SFTP and make rclone's VFS retry in a
+            // tight loop, which stalls the NFS mount and triggers macOS "Server connections interrupted".
+            "--exclude", "*.sock",
             "--volname", c.displayName,
             "--vfs-cache-mode", "full", "--vfs-cache-max-age", "24h",
             "--vfs-cache-max-size", "\(c.cacheSizeGB)G", "--vfs-fast-fingerprint",
@@ -408,16 +411,22 @@ final class MountManager: ObservableObject {
             // The Mac's NFS client caches attributes for up to 60 s and remembers missing names;
             // asking local rclone again is cheap, and lets server changes show up within seconds
             "-o", "acregmin=1", "-o", "acregmax=3", "-o", "acdirmin=1", "-o", "acdirmax=3", "-o", "nonegnamecache",
-            // Soft + interruptible NFS mount with short timeout (< macOS's 5 s initialdowndelay) so
-            // background hiccups/sleep-wake return quietly instead of freezing Finder and popping up
-            // macOS's "Server connections interrupted" dialog.
-            "-o", "soft", "-o", "intr", "-o", "timeo=10", "-o", "retrans=3", "-o", "mutejukebox",
+            // Soft + interruptible NFS mount. When macOS's initialdowndelay is still at its 5 s
+            // default, use dumbtimer + timeo=15 + retrans=2 (3 s linear) so stalled calls fail
+            // quietly before macOS posts VQ_NOTRESP ("Server connections interrupted"). Once
+            // initialdowndelay is raised in /etc/nfs.conf, allow a more generous timeout.
+            "-o", "soft", "-o", "intr", "-o", "mutejukebox",
             // rclone's NFS server has no lock manager. Without this, file locks go to the Mac's own
             // rpc.lockd, which was starting up when a mount froze and couldn't be unmounted again
             "-o", "locallocks",
             "--rc", "--rc-no-auth", "--rc-addr", "unix://" + socketPath(c.id),
             "--log-file", logPath(c.id), "--log-level", "NOTICE",
         ]
+        if System.nfsInitialDownDelay() < 60 {
+            a += ["-o", "dumbtimer", "-o", "timeo=15", "-o", "retrans=2"]
+        } else {
+            a += ["-o", "timeo=20", "-o", "retrans=3"]
+        }
         // No --sftp-known-hosts-file: with --sftp-ssh, the system ssh checks host keys (from
         // ~/.ssh/known_hosts and ~/.ssh/config). rclone would only parse the file, never use it,
         // and its parser rejects the whole file over one bad line (e.g. a stray ssh-keyscan

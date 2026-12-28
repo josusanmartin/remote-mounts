@@ -20,6 +20,8 @@ private struct GeneralSettings: View {
     @AppStorage("showInDock") private var showInDock = true
     @AppStorage("clickAction") private var clickAction = "ask"
     @State private var notificationsDenied = false
+    @State private var nfsDownDelay = System.nfsInitialDownDelay()
+    @State private var nfsStatusMsg: String?
     @State private var itermEnabled = ITermIntegration.isEnabled
     @State private var itermPendingRestart = false
 
@@ -53,6 +55,32 @@ private struct GeneralSettings: View {
                         }
                         .controlSize(.small)
                     }
+                }
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("macOS “Server connections interrupted” dialog")
+                        Text(nfsDownDelay >= 3600
+                             ? "Silenced in /etc/nfs.conf (macOS won't pop up NFS disconnect alerts)."
+                             : "macOS currently pops up a system alert after \(nfsDownDelay) s of NFS lag.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if nfsDownDelay >= 3600 {
+                        Label("Silenced", systemImage: "checkmark.circle.fill")
+                            .font(.caption).foregroundStyle(.green)
+                    } else {
+                        Button("Silence…") {
+                            Task {
+                                let res = await Task.detached { System.silenceMacOSNFSPopups() }.value
+                                nfsDownDelay = System.nfsInitialDownDelay()
+                                nfsStatusMsg = res.ok ? nil : res.message
+                            }
+                        }
+                        .controlSize(.small)
+                    }
+                }
+                if let nfsStatusMsg {
+                    Text(nfsStatusMsg).font(.caption).foregroundStyle(.orange)
                 }
             }
             if ITermIntegration.isInstalled {

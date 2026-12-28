@@ -114,6 +114,44 @@ enum System {
         run("/usr/bin/killall", ["Finder"], timeout: 5)
     }
 
+    /// macOS's kernel delay (seconds) before KernelEventAgent pops up "Server connections interrupted"
+    /// for an unresponsive NFS mount (5 s by default on laptops).
+    static func nfsInitialDownDelay() -> Int {
+        var value: Int32 = 5
+        var size = MemoryLayout<Int32>.size
+        if sysctlbyname("vfs.generic.nfs.client.initialdowndelay", &value, &size, nil, 0) == 0 {
+            return Int(value)
+        }
+        return 5
+    }
+
+    /// Raises macOS's NFS unresponsive notification delay to 24 h (in /etc/nfs.conf and live via
+    /// sysctl) using the standard macOS admin prompt, so KernelEventAgent stops popping up
+    /// "Server connections interrupted" dialogs on transient hiccups or sleep/wake.
+    static func silenceMacOSNFSPopups() -> (ok: Bool, message: String) {
+        let cmd = """
+        touch /etc/nfs.conf
+        grep -vE '^\\s*nfs\\.client\\.(initial|next)downdelay\\s*=' /etc/nfs.conf > /etc/nfs.conf.rmtmp || true
+        printf 'nfs.client.initialdowndelay = 86400\\nnfs.client.nextdowndelay = 86400\\n' >> /etc/nfs.conf.rmtmp
+        mv /etc/nfs.conf.rmtmp /etc/nfs.conf
+        /usr/sbin/sysctl -w vfs.generic.nfs.client.initialdowndelay=86400 vfs.generic.nfs.client.nextdowndelay=86400
+        """
+        let escaped = cmd
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+            .replacingOccurrences(of: "\n", with: "; ")
+        let (code, out) = run("/usr/bin/osascript", [
+            "-e", "do shell script \"\(escaped)\" with administrator privileges"
+        ], timeout: 60)
+        if code == 0 {
+            return (true, "Silenced (takes effect immediately and persists across restarts)")
+        }
+        if out.lowercased().contains("cancel") || out.contains("-128") {
+            return (false, "Cancelled")
+        }
+        return (false, out.split(whereSeparator: \.isNewline).last.map(String.init) ?? "Couldn't update /etc/nfs.conf")
+    }
+
     /// Clears whatever a previous run left at `mountPoint`: a still-running rclone (stopped after
     /// unmounting through it) or a mount whose rclone died. `lastPort` is the port that rclone served on.
     static func forceCleanup(mountPoint: String, lastPort: Int?) {
