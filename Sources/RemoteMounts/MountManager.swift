@@ -52,6 +52,8 @@ final class MountManager: ObservableObject {
     private var processes: [UUID: Process] = [:]
     private var preparing: Set<UUID> = []
     private var startedAt: [UUID: Date] = [:]
+    private var lastActivityAt: [UUID: Date] = [:]
+    private var idleChecking: Set<UUID> = []
     private var failures: [UUID: Int] = [:]
     private var retries: [UUID: DispatchWorkItem] = [:]
     private var remountAfterExit: Set<UUID> = []
@@ -75,6 +77,15 @@ final class MountManager: ObservableObject {
         UserDefaults.standard.object(forKey: "connectionNotifications") as? Bool ?? false
     }
 
+    var unmountOnSleep: Bool {
+        UserDefaults.standard.object(forKey: "unmountOnSleep") as? Bool ?? true
+    }
+
+    /// Minutes of inactivity before an unused mount is quietly unmounted (0 = never).
+    var idleUnmountMinutes: Int {
+        UserDefaults.standard.object(forKey: "idleUnmountMinutes") as? Int ?? 15
+    }
+
     private init() {
         for dir in [Self.supportDir, Self.logDir, Self.cacheRoot] {
             try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
@@ -83,7 +94,8 @@ final class MountManager: ObservableObject {
         for c in configs where c.autoMount { mount(c.id, userInitiated: false) }
         // .common so they keep running while a modal alert (e.g. the quit prompt) is up
         for (interval, action) in [(1.0, { [weak self] in self?.poll() }),
-                                   (2.0, { [weak self] in self?.refreshStats() })] as [(Double, () -> Void)] {
+                                   (2.0, { [weak self] in self?.refreshStats() }),
+                                   (60.0, { [weak self] in self?.checkIdleMounts() })] as [(Double, () -> Void)] {
             let t = Timer(timeInterval: interval, repeats: true) { _ in Task { @MainActor in action() } }
             RunLoop.main.add(t, forMode: .common)
             timers.append(t)
@@ -92,6 +104,11 @@ final class MountManager: ObservableObject {
             Task { @MainActor in self?.networkChanged(up: path.status == .satisfied) }
         }
         pathMonitor.start(queue: .global(qos: .utility))
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.willSleepNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.handleWillSleep() }
+        }
         NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
         ) { [weak self] _ in
@@ -411,22 +428,14 @@ final class MountManager: ObservableObject {
             // The Mac's NFS client caches attributes for up to 60 s and remembers missing names;
             // asking local rclone again is cheap, and lets server changes show up within seconds
             "-o", "acregmin=1", "-o", "acregmax=3", "-o", "acdirmin=1", "-o", "acdirmax=3", "-o", "nonegnamecache",
-            // Soft + interruptible NFS mount. When macOS's initialdowndelay is still at its 5 s
-            // default, use dumbtimer + timeo=15 + retrans=2 (3 s linear) so stalled calls fail
-            // quietly before macOS posts VQ_NOTRESP ("Server connections interrupted"). Once
-            // initialdowndelay is raised in /etc/nfs.conf, allow a more generous timeout.
-            "-o", "soft", "-o", "intr", "-o", "mutejukebox",
+            // Soft + interruptible NFS mount with locallocks so unmount & timeouts stay clean.
+            "-o", "soft", "-o", "intr", "-o", "timeo=20", "-o", "retrans=3", "-o", "mutejukebox",
             // rclone's NFS server has no lock manager. Without this, file locks go to the Mac's own
             // rpc.lockd, which was starting up when a mount froze and couldn't be unmounted again
             "-o", "locallocks",
             "--rc", "--rc-no-auth", "--rc-addr", "unix://" + socketPath(c.id),
             "--log-file", logPath(c.id), "--log-level", "NOTICE",
         ]
-        if System.nfsInitialDownDelay() < 60 {
-            a += ["-o", "dumbtimer", "-o", "timeo=15", "-o", "retrans=2"]
-        } else {
-            a += ["-o", "timeo=20", "-o", "retrans=3"]
-        }
         // No --sftp-known-hosts-file: with --sftp-ssh, the system ssh checks host keys (from
         // ~/.ssh/known_hosts and ~/.ssh/config). rclone would only parse the file, never use it,
         // and its parser rejects the whole file over one bad line (e.g. a stray ssh-keyscan
@@ -526,9 +535,50 @@ final class MountManager: ObservableObject {
 
     /// Mounts if needed, then opens the folder in Finder once it's up.
     func mountAndOpen(_ id: UUID) {
+        lastActivityAt[id] = Date()
         if status(id).isUp { openInFinder(id); return }
         openWhenMounted.insert(id)
         mount(id)
+    }
+
+    private func handleWillSleep() {
+        guard unmountOnSleep else { return }
+        for id in Array(processes.keys) where status(id).isUp {
+            if (stats[id]?.pendingUploads ?? 0) == 0 {
+                unmount(id)
+            }
+        }
+    }
+
+    /// Quietly unmounts servers that haven't had open files or transfers for `idleUnmountMinutes`,
+    /// preventing macOS's "Server connections interrupted" dialog from popping up on unused mounts.
+    private func checkIdleMounts() {
+        let mins = idleUnmountMinutes
+        guard mins > 0 else { return }
+        let threshold = TimeInterval(mins * 60)
+        let now = Date()
+        for (id, p) in processes where p.isRunning && status(id) == .mounted && !idleChecking.contains(id) {
+            if let s = stats[id], s.pendingUploads > 0 || !s.transferring.isEmpty {
+                lastActivityAt[id] = now
+                continue
+            }
+            let last = lastActivityAt[id] ?? startedAt[id] ?? now
+            guard now.timeIntervalSince(last) >= threshold,
+                  let mp = activeConfigs[id]?.expandedMountPoint else { continue }
+            idleChecking.insert(id)
+            DispatchQueue.global(qos: .utility).async {
+                let holders = System.appsUsing(mp)
+                Task { @MainActor in
+                    self.idleChecking.remove(id)
+                    guard self.processes[id] === p, self.status(id) == .mounted else { return }
+                    if !holders.isEmpty {
+                        self.lastActivityAt[id] = Date()
+                    } else if (self.stats[id]?.pendingUploads ?? 0) == 0 {
+                        self.unmount(id)
+                    }
+                }
+            }
+        }
     }
 
     func showLog(_ id: UUID) {
@@ -560,6 +610,7 @@ final class MountManager: ObservableObject {
         processes[id] = nil
         activeConfigs[id] = nil
         startedAt[id] = nil
+        lastActivityAt[id] = nil
         stats[id] = nil
         unmountWhenIdle.remove(id)
         if let mp, System.mountedPaths().contains(mp) {
@@ -612,6 +663,7 @@ final class MountManager: ObservableObject {
             if mounted.contains(mp) {
                 if statuses[id] == .mounting || status(id).isFailed {
                     statuses[id] = .mounted
+                    lastActivityAt[id] = Date()
                     if (failures[id] ?? 0) > 0, let name = config(id)?.displayName {
                         notify("\(name) reconnected", "Mounted again at \(activeConfigs[id]?.displayMountPoint ?? mp).")
                     }
@@ -639,6 +691,9 @@ final class MountManager: ObservableObject {
                     let s = MountStats(vfs: vfs, core: core)
                     let old = self.stats[id]
                     if old != s { self.stats[id] = s }
+                    if s.pendingUploads > 0 || !s.transferring.isEmpty {
+                        self.lastActivityAt[id] = Date()
+                    }
                     if s.erroredFiles > (old?.erroredFiles ?? 0), let name = self.config(id)?.displayName {
                         self.notify("Upload failed on \(name)", "\(s.erroredFiles) file(s) couldn't be uploaded. rclone will keep retrying; see the log.")
                     }

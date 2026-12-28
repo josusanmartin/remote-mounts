@@ -8,7 +8,7 @@ struct MountConfig: Codable, Identifiable, Equatable {
     /// Empty = the remote home folder, "/" = the whole filesystem, otherwise relative to home or absolute.
     var remotePath = ""
     var mountPoint = MountConfig.autoMountPoint(for: "New Server")
-    var autoMount = true
+    var autoMount = false
     var readOnly = false
     var cacheSizeGB = 10
     var dirCacheMinutes = 10

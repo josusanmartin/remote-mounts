@@ -18,10 +18,10 @@ private struct GeneralSettings: View {
     @EnvironmentObject var m: MountManager
     @AppStorage("connectionNotifications") private var notifications = false
     @AppStorage("showInDock") private var showInDock = true
+    @AppStorage("unmountOnSleep") private var unmountOnSleep = true
+    @AppStorage("idleUnmountMinutes") private var idleUnmountMinutes = 15
     @AppStorage("clickAction") private var clickAction = "ask"
     @State private var notificationsDenied = false
-    @State private var nfsDownDelay = System.nfsInitialDownDelay()
-    @State private var nfsStatusMsg: String?
     @State private var itermEnabled = ITermIntegration.isEnabled
     @State private var itermPendingRestart = false
 
@@ -42,6 +42,20 @@ private struct GeneralSettings: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section {
+                Picker("Unmount idle servers after", selection: $idleUnmountMinutes) {
+                    Text("Never").tag(0)
+                    Text("5 minutes").tag(5)
+                    Text("15 minutes").tag(15)
+                    Text("30 minutes").tag(30)
+                    Text("1 hour").tag(60)
+                }
+                Toggle("Unmount servers when this Mac sleeps", isOn: $unmountOnSleep)
+                Text("Keeps unused mounts out of the way so macOS doesn't pop up “Server connections interrupted” dialogs. Click any server in the menu to mount it again in seconds; drag-and-drop sending works even while unmounted.")
+                    .font(.caption).foregroundStyle(.secondary)
+            } header: {
+                Text("Idle & Sleep")
+            }
+            Section {
                 Toggle("Notify me when a server disconnects or fails", isOn: $notifications)
                 Text("When off, connection issues stay silent in the menu bar while Remote Mounts retries in the background.")
                     .font(.caption).foregroundStyle(.secondary)
@@ -55,36 +69,6 @@ private struct GeneralSettings: View {
                         }
                         .controlSize(.small)
                     }
-                }
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("macOS “Server connections interrupted” dialog")
-                        Text(nfsDownDelay >= 3600
-                             ? "Silenced in /etc/nfs.conf (macOS won't pop up NFS disconnect alerts)."
-                             : "macOS currently pops up a system alert after \(nfsDownDelay) s of NFS lag.")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    if nfsDownDelay >= 3600 {
-                        Label("Silenced", systemImage: "checkmark.circle.fill")
-                            .font(.caption).foregroundStyle(.green)
-                    } else {
-                        Button("Silence…") {
-                            Task {
-                                let res = await Task.detached { System.silenceMacOSNFSPopups() }.value
-                                nfsDownDelay = System.nfsInitialDownDelay()
-                                nfsStatusMsg = res.ok ? nil : res.message
-                                if res.ok {
-                                    // Existing mounts keep the old initialdowndelay until remounted
-                                    for c in m.configs where m.status(c.id).isUp { m.remount(c.id) }
-                                }
-                            }
-                        }
-                        .controlSize(.small)
-                    }
-                }
-                if let nfsStatusMsg {
-                    Text(nfsStatusMsg).font(.caption).foregroundStyle(.orange)
                 }
             }
             if ITermIntegration.isInstalled {
