@@ -74,6 +74,10 @@ private struct GeneralSettings: View {
                                 let res = await Task.detached { System.silenceMacOSNFSPopups() }.value
                                 nfsDownDelay = System.nfsInitialDownDelay()
                                 nfsStatusMsg = res.ok ? nil : res.message
+                                if res.ok {
+                                    // Existing mounts keep the old initialdowndelay until remounted
+                                    for c in m.configs where m.status(c.id).isUp { m.remount(c.id) }
+                                }
                             }
                         }
                         .controlSize(.small)
